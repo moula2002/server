@@ -364,7 +364,7 @@ function calculateCustomerPrice(
     };
   }
 
-  let isPackagePrice = false;
+  let isPackagePrice = true;
   if (typeof arg1 === 'object' && arg1 !== null) {
     if (arg1.priceBasis === 'per_package') {
       isPackagePrice = true;
@@ -494,7 +494,7 @@ function processProductPricing(payload, commissions = []) {
   }
   if (!unitSize || unitSize <= 0) unitSize = 1;
 
-  const priceBasis = payload.priceBasis || (payload.isPackagePrice ? 'per_package' : 'per_unit');
+  const priceBasis = payload.priceBasis || (payload.isPackagePrice !== undefined ? (payload.isPackagePrice ? 'per_package' : 'per_unit') : 'per_package');
 
   const targetPincode = payload.pincode || payload.sellerPincode || payload.shippingPincode || null;
   const adminRule = findCategoryCommission(commissions, categoryId, unit, measurementUnit, targetPincode);

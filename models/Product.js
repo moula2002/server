@@ -33,7 +33,7 @@ const productSchema = new mongoose.Schema({
   unitSize: { type: Number, default: 1 },
   measurementBasis: { type: String, default: 'KG' },
   measurementUnit: { type: String, default: 'KG' },
-  priceBasis: { type: String, enum: ['per_unit', 'per_package'], default: 'per_unit' },
+  priceBasis: { type: String, enum: ['per_unit', 'per_package'], default: 'per_package' },
   sellerPricePerBaseUnit: { type: Number, default: 0 },
   sellerPricePerProductUnit: { type: Number, default: 0 },
   sellerPricePerPackage: { type: Number, default: 0 },
