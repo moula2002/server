@@ -1709,11 +1709,11 @@ router.all('/:id/status', protect, async (req, res) => {
       });
     }
 
-    // 4. Allowed manual status options for Admin: Only Pending and Packed
-    const allowedManualAdminStatuses = ['Pending', 'Packed'];
+    // 4. Allowed manual status options for Admin: Pending, Packed, and Rejected
+    const allowedManualAdminStatuses = ['Pending', 'Packed', 'Rejected', 'Rejected by Seller'];
     if (isAdmin && !allowedManualAdminStatuses.includes(normalizedTargetStatus)) {
       return res.status(403).json({
-        message: "403 Forbidden: Only 'Pending' and 'Packed' statuses can be manually updated in the Orders panel."
+        message: "403 Forbidden: Only 'Pending', 'Packed', and 'Rejected' statuses can be manually updated in the Orders panel."
       });
     }
 
@@ -1742,7 +1742,7 @@ router.all('/:id/status', protect, async (req, res) => {
         }
       }
 
-      if (!['Packed', 'Rejected by Seller'].includes(status)) {
+      if (!['Packed', 'Rejected by Seller', 'Rejected'].includes(status)) {
         return res.status(403).json({ message: `403 Forbidden: Sellers are not permitted to set status to '${status}'.` });
       }
 
@@ -1776,14 +1776,14 @@ router.all('/:id/status', protect, async (req, res) => {
     let shouldUpdateGlobalStatus = true;
 
     if (order.sellerPickups && order.sellerPickups.length > 1) {
-      if (isSeller && (status === 'Packed' || status === 'Rejected by Seller')) {
+      if (isSeller && (status === 'Packed' || status === 'Rejected by Seller' || status === 'Rejected')) {
         const sellerPickup = order.sellerPickups.find(sp => sp.sellerId.toString() === req.user._id.toString());
         if (sellerPickup) {
           sellerPickup.status = status;
 
           // Only update global status if ALL sellers have processed (Packed/Rejected/Out for Delivery)
           const allProcessed = order.sellerPickups.every(sp =>
-            sp.status === 'Packed' || sp.status === 'Rejected by Seller' || sp.status === 'Out for Delivery'
+            sp.status === 'Packed' || sp.status === 'Rejected by Seller' || sp.status === 'Rejected' || sp.status === 'Out for Delivery'
           );
           if (!allProcessed) {
             shouldUpdateGlobalStatus = false;
@@ -1949,11 +1949,16 @@ router.all('/:id/status', protect, async (req, res) => {
     }
     emitOrderRealtimeUpdate(order, 'update');
 
-    // If status changed to Cancelled, restore stock
-    if (status === 'Cancelled' && previousStatus !== 'Cancelled') {
-      for (const item of order.items) {
+    // If status changed to Cancelled or Rejected, restore stock exactly once
+    const isNowRejectedOrCancelled = ['Cancelled', 'Rejected', 'Rejected by Seller'].includes(status);
+    const wasAlreadyRejectedOrCancelled = ['Cancelled', 'Rejected', 'Rejected by Seller'].includes(previousStatus);
+
+    if (isNowRejectedOrCancelled && !wasAlreadyRejectedOrCancelled && !order.stockRestored) {
+      for (const item of (order.items || [])) {
         await adjustProductStock(ProductModel, item.productId, item.variantSize, item.quantity, order.userId?.role);
       }
+      order.stockRestored = true;
+      await order.save();
     }
 
     res.json(order);
