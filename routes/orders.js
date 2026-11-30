@@ -1534,21 +1534,44 @@ router.put('/:id/ship', protect, async (req, res) => {
 });
 
 // @route   PUT /api/orders/:id/assign-cash
-// @desc    Assign a cash member to an order
+// @desc    Assign a cash member to an order (allowed at Packed, Out for Delivery, Delivered, etc.)
 router.put('/:id/assign-cash', protect, async (req, res) => {
   try {
-    const { Order: OrderModel } = getModels(req);
+    const isAdmin = !!req.admin || ['super_admin', 'superadmin', 'normal_admin', 'manager', 'logistics', 'sales', 'accounting', 'b2b_admin', 'b2c_admin'].includes(req.user?.role);
+    if (!isAdmin) {
+      return res.status(403).json({ message: '403 Forbidden: Admin authorization required' });
+    }
+
+    const { Order: OrderModel, CashCollector: CashCollectorModel, Driver: DriverModel, Admin: AdminModel } = getModels(req);
     const order = await OrderModel.findById(req.params.id);
     if (!order) return res.status(404).json({ message: 'Order not found' });
 
-    order.cashPersonId = req.body.cashPersonId;
+    const { cashPersonId } = req.body;
+    if (!cashPersonId) {
+      return res.status(400).json({ message: 'cashPersonId is required' });
+    }
+
+    order.cashPersonId = cashPersonId;
+    order.codAssignedAt = new Date();
+    if (!order.codCollectionStatus || order.codCollectionStatus === 'Not Collected') {
+      order.codCollectionStatus = 'Pending';
+    }
     await order.save();
     emitOrderRealtimeUpdate(order, 'update');
 
     const populatedOrder = await OrderModel.findById(order._id)
       .populate('userId', 'name email role businessName companyName')
       .populate('driverId', 'name phone vehicleNo vehicleDetails')
-      .populate('cashPersonId', 'name phone');
+      .populate('cashPersonId', 'name phone')
+      .lean();
+
+    // Fallback lookup if cashPersonId is an Admin (cash_collector) or Driver rather than CashCollector doc
+    if (populatedOrder && !populatedOrder.cashPersonId && order.cashPersonId) {
+      const fallbackAdmin = await AdminModel.findById(order.cashPersonId).select('name phone').lean().catch(() => null);
+      const fallbackDriver = !fallbackAdmin ? await DriverModel.findById(order.cashPersonId).select('name phone').lean().catch(() => null) : null;
+      const resolved = fallbackAdmin || fallbackDriver;
+      if (resolved) populatedOrder.cashPersonId = resolved;
+    }
 
     res.json(populatedOrder);
   } catch (error) {
