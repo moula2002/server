@@ -364,7 +364,7 @@ function calculateCustomerPrice(
     };
   }
 
-  let isPackagePrice = false;
+  let isPackagePrice = true;
   if (typeof arg1 === 'object' && arg1 !== null) {
     if (arg1.priceBasis === 'per_package') {
       isPackagePrice = true;
@@ -389,14 +389,12 @@ function calculateCustomerPrice(
   let sPricePerProductUnit = 0;
 
   if (typeof arg1 === 'object' && arg1 !== null && arg1.sellerPricePerProductUnit !== undefined && arg1.sellerPricePerBaseUnit !== undefined && arg1.sellerPricePerProductUnit > 0 && arg1.sellerPricePerBaseUnit > 0) {
-    sellerPricePerBaseUnit = round2(arg1.sellerPricePerBaseUnit);
+    sellerPricePerBaseUnit = round2(arg1.sellerPricePerProductUnit);
     sPricePerProductUnit = round2(arg1.sellerPricePerProductUnit);
-  } else if (isPackagePrice) {
-    sPricePerProductUnit = round2(basePrice);
-    sellerPricePerBaseUnit = uSize > 0 ? round2(basePrice / uSize) : round2(basePrice);
   } else {
+    // Base Price directly determines the package selling price (no unitSize multiplication or division)
+    sPricePerProductUnit = round2(basePrice);
     sellerPricePerBaseUnit = round2(basePrice);
-    sPricePerProductUnit = round2(basePrice * uSize);
   }
 
   let commissionPerProductUnit = 0;
@@ -494,7 +492,7 @@ function processProductPricing(payload, commissions = []) {
   }
   if (!unitSize || unitSize <= 0) unitSize = 1;
 
-  const priceBasis = payload.priceBasis || (payload.isPackagePrice ? 'per_package' : 'per_unit');
+  const priceBasis = payload.priceBasis || (payload.isPackagePrice !== undefined ? (payload.isPackagePrice ? 'per_package' : 'per_unit') : 'per_package');
 
   const targetPincode = payload.pincode || payload.sellerPincode || payload.shippingPincode || null;
   const adminRule = findCategoryCommission(commissions, categoryId, unit, measurementUnit, targetPincode);
@@ -527,7 +525,7 @@ function processProductPricing(payload, commissions = []) {
     } else if (payload.sellerB2bPrice !== undefined && payload.sellerB2bPrice !== '' && payload.sellerB2bPrice !== null) {
       rawSellerPrice = payload.sellerB2bPrice;
     } else if (payload.sellerPricePerBaseUnit !== undefined && payload.sellerPricePerBaseUnit !== '' && payload.sellerPricePerBaseUnit !== null) {
-      rawSellerPrice = unitSize > 0 ? Number(payload.sellerPricePerBaseUnit) * unitSize : payload.sellerPricePerBaseUnit;
+      rawSellerPrice = payload.sellerPricePerBaseUnit;
     } else if (payload.b2bPrice !== undefined && payload.b2bPrice !== '' && payload.b2bPrice !== null) {
       rawSellerPrice = payload.b2bPrice;
     } else if (payload.price !== undefined && payload.price !== '' && payload.price !== null) {
@@ -839,8 +837,7 @@ function applyCommission(product, commissions = [], pincode = null) {
   } else if (product.sellerB2bPrice !== undefined && product.sellerB2bPrice !== null && Number(product.sellerB2bPrice) > 0) {
     rawSeller = product.sellerB2bPrice;
   } else if (product.sellerPricePerBaseUnit !== undefined && product.sellerPricePerBaseUnit !== null && Number(product.sellerPricePerBaseUnit) > 0) {
-    const perBase = Number(product.sellerPricePerBaseUnit);
-    rawSeller = (priceBasis === 'per_package' && unitSize > 1) ? (perBase * unitSize) : perBase;
+    rawSeller = product.sellerPricePerBaseUnit;
   } else {
     rawSeller = product.b2bPrice || product.price || 0;
   }
@@ -872,8 +869,7 @@ function applyCommission(product, commissions = [], pincode = null) {
     } else if (v.sellerPricePerProductUnit !== undefined && v.sellerPricePerProductUnit !== null && Number(v.sellerPricePerProductUnit) > 0) {
       vSellerPrice = Number(v.sellerPricePerProductUnit);
     } else if (v.sellerPricePerBaseUnit !== undefined && v.sellerPricePerBaseUnit !== null && Number(v.sellerPricePerBaseUnit) > 0) {
-      const perBase = Number(v.sellerPricePerBaseUnit);
-      vSellerPrice = (vPriceBasis === 'per_package' && vUnitSize > 1) ? (perBase * vUnitSize) : perBase;
+      vSellerPrice = Number(v.sellerPricePerBaseUnit);
     } else if (v.price !== undefined && v.price !== null && Number(v.price) > 0) {
       vSellerPrice = Number(v.price);
     }
@@ -939,8 +935,7 @@ function applyCommission(product, commissions = [], pincode = null) {
     } else if (v.sellerPricePerProductUnit !== undefined && v.sellerPricePerProductUnit !== null && Number(v.sellerPricePerProductUnit) > 0) {
       vSellerPrice = Number(v.sellerPricePerProductUnit);
     } else if (v.sellerPricePerBaseUnit !== undefined && v.sellerPricePerBaseUnit !== null && Number(v.sellerPricePerBaseUnit) > 0) {
-      const perBase = Number(v.sellerPricePerBaseUnit);
-      vSellerPrice = (vPriceBasis === 'per_package' && vUnitSize > 1) ? (perBase * vUnitSize) : perBase;
+      vSellerPrice = Number(v.sellerPricePerBaseUnit);
     } else if (v.price !== undefined && v.price !== null && Number(v.price) > 0) {
       vSellerPrice = Number(v.price);
     }
@@ -1173,8 +1168,8 @@ function calculatePricingBreakdown({
       ? sellerPricePerBaseUnit
       : (sellerPrice !== undefined ? sellerPrice : sellerUnitPrice);
     const enteredBasePrice = parseFloat(rawVal) || 0;
+    sPricePerProductUnit = round2(enteredBasePrice);
     sPricePerBaseUnit = round2(enteredBasePrice);
-    sPricePerProductUnit = round2(enteredBasePrice * uSize);
   }
 
   // Step 2: Commission Per Product Unit (e.g. 20 * 30 = 600)

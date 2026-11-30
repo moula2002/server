@@ -786,7 +786,7 @@ router.post('/', protect, upload.fields([{ name: 'image', maxCount: 1 }, { name:
     const comms = await loadCommissions(req);
     const packagingType = req.body.packagingType || cleanUnit;
     const measurementBasis = req.body.measurementBasis || req.body.measurementUnit || 'KG';
-    const priceBasis = req.body.priceBasis || (req.body.isPackagePrice ? 'per_package' : 'per_unit');
+    const priceBasis = req.body.priceBasis || (req.body.isPackagePrice !== undefined ? (req.body.isPackagePrice ? 'per_package' : 'per_unit') : 'per_package');
 
     const baseSellerEntered = req.body.sellerB2bPrice || req.body.sellerPrice || b2bPrice || price;
     const pricingPayload = processProductPricing({
@@ -1161,7 +1161,7 @@ router.post(['/calculate-pricing', '/calculate-price'], async (req, res) => {
       let targetUnitSize = product.unitSize || 1;
       let targetPackagingType = product.packagingType || product.unit || 'BAG';
       let targetMeasurementBasis = product.measurementBasis || product.measurementUnit || 'KG';
-      let targetPriceBasis = product.priceBasis || 'per_unit';
+      let targetPriceBasis = product.priceBasis || 'per_package';
       let targetSellerPricePerBaseUnit = product.sellerPricePerBaseUnit;
       let targetSellerPricePerProductUnit = product.sellerPricePerProductUnit;
 
