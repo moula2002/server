@@ -570,7 +570,7 @@ const handleConfirmCollection = async (req, res) => {
           codCollectionStatus: isFull ? 'Collected' : 'Partial',
           codCollectedAt: new Date(),
           codCollectedBy: { id: req.user._id, name: req.user?.name || 'Collector', role: req.user?.role || 'cash_collector' },
-          ...(isFull ? { paymentStatus: 'Completed', paidAt: new Date(), codCashCredited: true, codCashCreditedAt: new Date() } : {})
+          ...(isFull ? { paymentMethod: 'Cash', paymentStatus: 'Completed', paidAt: new Date(), codCashCredited: true, codCashCreditedAt: new Date() } : {})
         },
         $push: {
           codCollectionHistory: {
