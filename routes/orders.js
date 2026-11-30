@@ -2183,44 +2183,15 @@ router.post('/:id/verify-delivery-otp', protect, async (req, res) => {
       });
     }
 
-    // Handle payment update if delivered with Cash (atomic single-credit guard)
+    // Delivery OTP confirms physical delivery ONLY.
+    // COD / Cash payment status must NOT be marked Completed automatically at delivery time;
+    // it is updated to Completed / Cash only when the assigned Cash Collector confirms the collected amount.
     const isCodOrderMethod = ['cod', 'cash at delivery', 'cash', 'upi at delivery'].includes(String(order.paymentMethod || '').trim().toLowerCase());
-    if (isCash || req.body.isCash || (isCodOrderMethod && paymentStatus === 'Completed')) {
-      const creditClaim = await OrderModel.findOneAndUpdate(
-        { _id: order._id, codCashCredited: { $ne: true } },
-        { $set: { codCashCredited: true, codCashCreditedAt: new Date() } },
-        { returnDocument: 'after' }
-      );
-
-      if (creditClaim) {
-        if (order.cashPersonId) {
-          await CashCollectorModel.findByIdAndUpdate(order.cashPersonId, {
-            $inc: { amount: Number(order.totalAmount) || 0 }
-          });
-          order.codCollectionStatus = 'Collected';
-          order.codCollectedAmount = Number(order.totalAmount) || 0;
-          order.codCollectedAt = new Date();
-        } else if (order.driverId) {
-          const driver = await DriverModel.findById(order.driverId);
-          if (driver && driver.cashManagement) {
-            await DriverModel.findByIdAndUpdate(order.driverId, {
-              $inc: { wallet: Number(order.totalAmount) || 0 }
-            });
-            order.codCollectionStatus = 'Collected';
-            order.codCollectedAmount = Number(order.totalAmount) || 0;
-            order.codCollectedAt = new Date();
-          } else {
-            order.codCollectionStatus = 'Disputed';
-            order.codRemarks = 'WARNING: Delivered COD cash without Cash Management permission on driver';
-          }
-        }
+    if (isCodOrderMethod && order.paymentStatus !== 'Completed') {
+      order.paymentStatus = 'Pending';
+      if (!order.codCollectionStatus || order.codCollectionStatus === 'Not Collected') {
+        order.codCollectionStatus = 'Pending';
       }
-      order.paymentMethod = 'Cash';
-      order.paymentStatus = 'Completed';
-      order.codCashCredited = true;
-      order.paidAt = new Date();
-    } else if (paymentStatus) {
-      order.paymentStatus = paymentStatus;
     }
 
     await order.save();
