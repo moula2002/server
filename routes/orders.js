@@ -944,13 +944,12 @@ router.get('/myorders', protect, async (req, res) => {
       .populate('cashPersonId')
       .sort({ createdAt: -1 });
 
-    // Safeguard: if a return driver is assigned but returnCustomerOtp is missing and unverified, generate one
+    // Safeguard: if return is approved or return driver assigned but returnCustomerOtp is missing and unverified, generate one
     for (const ord of orders) {
       if (
-        ord.returnDriverId &&
         !ord.returnCustomerOtp &&
         !ord.returnCustomerOtpVerifiedAt &&
-        ord.orderStatus === 'Return Driver Assigned'
+        (ord.orderStatus === 'Return Driver Assigned' || ord.orderStatus === 'Return Approved' || (ord.returnDriverId && ord.returnStatus === 'Approved'))
       ) {
         ord.returnCustomerOtp = generateOTP(6);
         ord.returnCustomerOtpExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
@@ -3106,6 +3105,12 @@ router.put('/:id/return-approve', protect, async (req, res) => {
       name: adminUser.name || 'Admin',
       email: adminUser.email || ''
     };
+    if (!order.returnCustomerOtp) {
+      order.returnCustomerOtp = generateOTP(6);
+      order.returnCustomerOtpExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+      order.returnCustomerOtpAttempts = 0;
+      order.returnCustomerOtpVerifiedAt = null;
+    }
     // Safely set orderStatus matching the running schema enum
     const validOrderStatuses = OrderModel.schema?.path('orderStatus')?.enumValues || [];
     if (validOrderStatuses.includes('Return Approved')) {
@@ -3388,10 +3393,13 @@ router.put('/:id/assign-return-driver', protect, async (req, res) => {
 
     const RETURN_OTP_EXPIRY_MS = 24 * 60 * 60 * 1000; // 24 hours
     order.returnDriverId = driverId;
-    order.returnCustomerOtp = generateOTP(6);
-    order.returnCustomerOtpExpiresAt = new Date(Date.now() + RETURN_OTP_EXPIRY_MS);
-    order.returnCustomerOtpAttempts = 0;
-    order.returnCustomerOtpVerifiedAt = null;
+    const isOtpValid = order.returnCustomerOtp && (!order.returnCustomerOtpExpiresAt || new Date() <= new Date(order.returnCustomerOtpExpiresAt));
+    if (!isOtpValid) {
+      order.returnCustomerOtp = generateOTP(6);
+      order.returnCustomerOtpExpiresAt = new Date(Date.now() + RETURN_OTP_EXPIRY_MS);
+      order.returnCustomerOtpAttempts = 0;
+      order.returnCustomerOtpVerifiedAt = null;
+    }
     order.orderStatus = 'Return Driver Assigned';
 
     const uniqueSellerIds = [...new Set(approvedItems.map(i => i.seller.sellerId.toString()))];
@@ -3420,7 +3428,7 @@ router.put('/:id/assign-return-driver', protect, async (req, res) => {
 // @desc    Driver picks up items from customer (Assigned Return Driver or Admin)
 router.put('/:id/return-pickup', protect, async (req, res) => {
   try {
-    const { otp } = req.body;
+    const otp = req.body.otp ?? req.body.returnCustomerOtp ?? req.body.pickupOtp ?? req.body.code;
     const { Order: OrderModel } = getModels(req);
     const order = await OrderModel.findById(req.params.id);
     if (!order) return res.status(404).json({ message: 'Order not found' });
@@ -3498,7 +3506,8 @@ router.put('/:id/return-pickup', protect, async (req, res) => {
 // @desc    Driver drops off items to a specific seller (Assigned Return Driver or Admin)
 router.put('/:id/return-delivery', protect, async (req, res) => {
   try {
-    const { sellerId, otp } = req.body;
+    const { sellerId } = req.body;
+    const otp = req.body.otp ?? req.body.returnOtp ?? req.body.sellerReturnOtp ?? req.body.code;
     const { Order: OrderModel } = getModels(req);
     const order = await OrderModel.findById(req.params.id);
     if (!order) return res.status(404).json({ message: 'Order not found' });
