@@ -943,6 +943,22 @@ router.get('/myorders', protect, async (req, res) => {
       .select('-sellerReturnPickups.returnOtp')
       .populate('cashPersonId')
       .sort({ createdAt: -1 });
+
+    // Safeguard: if a return driver is assigned but returnCustomerOtp is missing and unverified, generate one
+    for (const ord of orders) {
+      if (
+        ord.returnDriverId &&
+        !ord.returnCustomerOtp &&
+        !ord.returnCustomerOtpVerifiedAt &&
+        ord.orderStatus === 'Return Driver Assigned'
+      ) {
+        ord.returnCustomerOtp = generateOTP(6);
+        ord.returnCustomerOtpExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+        ord.returnCustomerOtpAttempts = 0;
+        await ord.save();
+      }
+    }
+
     res.json(orders);
   } catch (error) {
     console.error('Fetch orders error:', error);
