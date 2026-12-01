@@ -964,6 +964,7 @@ router.get('/myorders', protect, async (req, res) => {
       return obj;
     });
 
+    console.log('[GET /api/orders/myorders] Final responseOrders:', JSON.stringify(responseOrders));
     res.json(responseOrders);
   } catch (error) {
     console.error('Fetch orders error:', error);
