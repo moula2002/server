@@ -956,7 +956,15 @@ router.get('/myorders', protect, async (req, res) => {
       }
     }
 
-    res.json(orders);
+    const responseOrders = orders.map(ord => {
+      const obj = ord.toObject ? ord.toObject() : { ...ord };
+      obj.deliveryOtp = obj.deliveryOtp ?? null;
+      obj.returnCustomerOtp = obj.returnCustomerOtp ?? null;
+      obj.returnCustomerOtpExpiresAt = obj.returnCustomerOtpExpiresAt ?? null;
+      return obj;
+    });
+
+    res.json(responseOrders);
   } catch (error) {
     console.error('Fetch orders error:', error);
     res.status(500).json({ message: error.message });
