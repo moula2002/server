@@ -349,10 +349,25 @@ const orderSchema = new mongoose.Schema({
     type: String,
     default: null
   },
+  returnCustomerOtpExpiresAt: {
+    type: Date,
+    default: null
+  },
+  returnCustomerOtpAttempts: {
+    type: Number,
+    default: 0
+  },
+  returnCustomerOtpVerifiedAt: {
+    type: Date,
+    default: null
+  },
   sellerReturnPickups: [{
     sellerId: { type: mongoose.Schema.Types.ObjectId, ref: 'Seller' },
     status: { type: String, enum: ['Pending', 'Returned to Seller'], default: 'Pending' },
-    returnOtp: String
+    returnOtp: { type: String, default: null },
+    returnOtpExpiresAt: { type: Date, default: null },
+    returnOtpAttempts: { type: Number, default: 0 },
+    returnOtpVerifiedAt: { type: Date, default: null }
   }],
   orderStatus: {
     type: String,

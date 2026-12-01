@@ -991,6 +991,15 @@ router.get('/returns', protect, async (req, res) => {
 
           return productIdsStr.includes(itemProductIdStr) || itemSellerIdStr === sellerIdStr;
         });
+        // Expose only this seller's handover info, never customer return OTP or other sellers' OTPs
+        const myReturnPickup = Array.isArray(order.sellerReturnPickups)
+          ? order.sellerReturnPickups.find(sp => sp.sellerId && sp.sellerId.toString() === sellerIdStr) || null
+          : null;
+        delete order.returnCustomerOtp;
+        delete order.returnCustomerOtpExpiresAt;
+        delete order.returnCustomerOtpAttempts;
+        order.sellerReturnPickups = myReturnPickup ? [myReturnPickup] : [];
+        order.sellerReturnPickup = myReturnPickup;
         return order;
       })
       .filter(order => order.items.length > 0); // Remove orders with no matching items

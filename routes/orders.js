@@ -940,6 +940,7 @@ router.get('/myorders', protect, async (req, res) => {
   try {
     const { Order: OrderModel } = getModels(req);
     const orders = await OrderModel.find({ userId: req.user._id })
+      .select('-sellerReturnPickups.returnOtp')
       .populate('cashPersonId')
       .sort({ createdAt: -1 });
     res.json(orders);
@@ -3369,15 +3370,22 @@ router.put('/:id/assign-return-driver', protect, async (req, res) => {
       return res.status(400).json({ message: 'No items are approved for return' });
     }
 
+    const RETURN_OTP_EXPIRY_MS = 24 * 60 * 60 * 1000; // 24 hours
     order.returnDriverId = driverId;
     order.returnCustomerOtp = generateOTP(6);
+    order.returnCustomerOtpExpiresAt = new Date(Date.now() + RETURN_OTP_EXPIRY_MS);
+    order.returnCustomerOtpAttempts = 0;
+    order.returnCustomerOtpVerifiedAt = null;
     order.orderStatus = 'Return Driver Assigned';
 
     const uniqueSellerIds = [...new Set(approvedItems.map(i => i.seller.sellerId.toString()))];
     order.sellerReturnPickups = uniqueSellerIds.map(sId => ({
       sellerId: sId,
       status: 'Pending',
-      returnOtp: generateOTP(6)
+      returnOtp: null, // Generated only after customer return pickup OTP is verified
+      returnOtpExpiresAt: null,
+      returnOtpAttempts: 0,
+      returnOtpVerifiedAt: null
     }));
 
     await order.save();
@@ -3410,10 +3418,20 @@ router.put('/:id/return-pickup', protect, async (req, res) => {
     if (!order.returnCustomerOtp) {
       return res.status(400).json({ message: 'Return customer OTP is missing or has already been verified.' });
     }
+    if (order.returnCustomerOtpExpiresAt && new Date() > new Date(order.returnCustomerOtpExpiresAt)) {
+      return res.status(400).json({ message: 'Return customer OTP has expired. Please reassign return driver to generate a new OTP.' });
+    }
+    if ((order.returnCustomerOtpAttempts || 0) >= 5) {
+      return res.status(429).json({ message: 'Too many invalid OTP attempts. Return customer OTP is locked.' });
+    }
     if (!otp || String(order.returnCustomerOtp).trim() !== String(otp).trim()) {
-      return res.status(400).json({ message: 'Invalid customer return OTP' });
+      order.returnCustomerOtpAttempts = (order.returnCustomerOtpAttempts || 0) + 1;
+      await order.save();
+      const remaining = Math.max(0, 5 - order.returnCustomerOtpAttempts);
+      return res.status(400).json({ message: `Invalid customer return OTP. ${remaining} attempt(s) remaining.` });
     }
 
+    const usedCustomerOtp = String(order.returnCustomerOtp).trim();
     let updatedCount = 0;
     order.items.forEach(item => {
       if (item.returnStatus === 'Return Approved') {
@@ -3425,6 +3443,23 @@ router.put('/:id/return-pickup', protect, async (req, res) => {
     if (updatedCount > 0) {
       order.orderStatus = 'Out for Return';
       order.returnCustomerOtp = null; // Invalidate after single use
+      order.returnCustomerOtpVerifiedAt = new Date();
+      const RETURN_OTP_EXPIRY_MS = 24 * 60 * 60 * 1000;
+      const expiresAt = new Date(Date.now() + RETURN_OTP_EXPIRY_MS);
+      if (Array.isArray(order.sellerReturnPickups)) {
+        order.sellerReturnPickups.forEach(sp => {
+          if (sp.status !== 'Returned to Seller') {
+            let sellerOtp = generateOTP(6);
+            while (sellerOtp === usedCustomerOtp) {
+              sellerOtp = generateOTP(6);
+            }
+            sp.returnOtp = sellerOtp;
+            sp.returnOtpExpiresAt = expiresAt;
+            sp.returnOtpAttempts = 0;
+            sp.returnOtpVerifiedAt = null;
+          }
+        });
+      }
     }
 
     await order.save();
@@ -3460,15 +3495,33 @@ router.put('/:id/return-delivery', protect, async (req, res) => {
 
     const sellerPickup = order.sellerReturnPickups.find(sp => sp.sellerId.toString() === sellerId);
     if (!sellerPickup) return res.status(400).json({ message: 'Seller return info not found' });
+
+    const hasPickedUpItems = order.items.some(
+      item => item.returnStatus === 'Picked Up from Customer' && item.seller?.sellerId?.toString() === String(sellerId)
+    );
+    if (!hasPickedUpItems && order.orderStatus !== 'Out for Return') {
+      return res.status(400).json({ message: 'Cannot verify seller handover before customer return pickup is completed.' });
+    }
+
     if (sellerPickup.status === 'Returned to Seller' || !sellerPickup.returnOtp) {
       return res.status(400).json({ message: 'Return drop-off OTP has already been verified for this seller' });
     }
+    if (sellerPickup.returnOtpExpiresAt && new Date() > new Date(sellerPickup.returnOtpExpiresAt)) {
+      return res.status(400).json({ message: 'Seller return handover OTP has expired.' });
+    }
+    if ((sellerPickup.returnOtpAttempts || 0) >= 5) {
+      return res.status(429).json({ message: 'Too many invalid OTP attempts. Seller handover OTP is locked.' });
+    }
     if (!otp || String(sellerPickup.returnOtp).trim() !== String(otp).trim()) {
-      return res.status(400).json({ message: 'Invalid seller return OTP' });
+      sellerPickup.returnOtpAttempts = (sellerPickup.returnOtpAttempts || 0) + 1;
+      await order.save();
+      const remaining = Math.max(0, 5 - sellerPickup.returnOtpAttempts);
+      return res.status(400).json({ message: `Invalid seller return OTP. ${remaining} attempt(s) remaining.` });
     }
 
     sellerPickup.status = 'Returned to Seller';
     sellerPickup.returnOtp = null; // Invalidate after single use
+    sellerPickup.returnOtpVerifiedAt = new Date();
 
     order.items.forEach(item => {
       if (item.returnStatus === 'Picked Up from Customer' && item.seller.sellerId.toString() === sellerId) {
