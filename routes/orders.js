@@ -26,7 +26,8 @@ const {
   prepareOrderDeliveryOtp,
   canResendDeliveryOtp,
   verifyOrderDeliveryOtp,
-  dispatchDeliveryOtpNotification
+  dispatchDeliveryOtpNotification,
+  ensureReturnCustomerOtp
 } = require('../utils/otpService');
 const { recordSellerHistoryEvent } = require('../utils/sellerHistory');
 
@@ -944,16 +945,9 @@ router.get('/myorders', protect, async (req, res) => {
       .populate('cashPersonId')
       .sort({ createdAt: -1 });
 
-    // Safeguard: if return is approved or return driver assigned but returnCustomerOtp is missing and unverified, generate one
+    // Safeguard: ensure returnCustomerOtp is generated and preserved whenever an order has an active return awaiting pickup
     for (const ord of orders) {
-      if (
-        !ord.returnCustomerOtp &&
-        !ord.returnCustomerOtpVerifiedAt &&
-        (ord.orderStatus === 'Return Driver Assigned' || ord.orderStatus === 'Return Approved' || (ord.returnDriverId && ord.returnStatus === 'Approved'))
-      ) {
-        ord.returnCustomerOtp = generateOTP(6);
-        ord.returnCustomerOtpExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
-        ord.returnCustomerOtpAttempts = 0;
+      if (ensureReturnCustomerOtp(ord)) {
         await ord.save();
       }
     }
@@ -2298,15 +2292,22 @@ router.get('/:id/track', protect, async (req, res) => {
       return res.status(403).json({ message: 'Not authorized to track this order' });
     }
 
+    if (ensureReturnCustomerOtp(order)) {
+      await order.save();
+    }
+
     const response = {
       orderId: order._id,
       orderStatus: order.orderStatus,
+      returnStatus: order.returnStatus || 'None',
       paymentMethod: order.paymentMethod,
       paymentStatus: order.paymentStatus,
       totalAmount: order.totalAmount,
       shippingAddress: order.shippingAddress,
       deliveryOtp: order.orderStatus === 'Out for Delivery' ? order.deliveryOtp : null,
       deliveryOtpExpiresAt: order.orderStatus === 'Out for Delivery' ? order.deliveryOtpExpiresAt : null,
+      returnCustomerOtp: order.returnCustomerOtp || null,
+      returnCustomerOtpExpiresAt: order.returnCustomerOtpExpiresAt || null,
       createdAt: order.createdAt,
       updatedAt: order.updatedAt
     };
@@ -2981,6 +2982,8 @@ router.post('/:id/items/:itemId/return', protect, async (req, res) => {
       order.orderStatus = 'Return Requested';
     }
 
+    ensureReturnCustomerOtp(order);
+
     const returnRequestedAt = new Date();
     await order.save();
     await recordSellerHistoryEvent(req, order, {
@@ -3046,6 +3049,8 @@ router.post('/:id/return-request', protect, async (req, res) => {
       });
     }
 
+    ensureReturnCustomerOtp(order);
+
     await order.save();
     await recordSellerHistoryEvent(req, order, {
       activityType: 'returns',
@@ -3105,12 +3110,7 @@ router.put('/:id/return-approve', protect, async (req, res) => {
       name: adminUser.name || 'Admin',
       email: adminUser.email || ''
     };
-    if (!order.returnCustomerOtp) {
-      order.returnCustomerOtp = generateOTP(6);
-      order.returnCustomerOtpExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
-      order.returnCustomerOtpAttempts = 0;
-      order.returnCustomerOtpVerifiedAt = null;
-    }
+    ensureReturnCustomerOtp(order);
     // Safely set orderStatus matching the running schema enum
     const validOrderStatuses = OrderModel.schema?.path('orderStatus')?.enumValues || [];
     if (validOrderStatuses.includes('Return Approved')) {
@@ -3335,12 +3335,7 @@ router.put('/:id/items/:itemId/return-status', protect, async (req, res) => {
       if (validOrderStatuses.includes('Return Approved')) {
         order.orderStatus = 'Return Approved';
       }
-      if (!order.returnCustomerOtp) {
-        order.returnCustomerOtp = generateOTP(6);
-        order.returnCustomerOtpExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
-        order.returnCustomerOtpAttempts = 0;
-        order.returnCustomerOtpVerifiedAt = null;
-      }
+      ensureReturnCustomerOtp(order);
     } else if (status === 'Return Rejected') {
       const anyStillRequested = order.items.some(i => i.returnStatus === 'Return Requested');
       const anyApproved = order.items.some(i => ['Return Approved', 'Picked Up from Customer', 'Returned to Seller'].includes(i.returnStatus));
@@ -3398,16 +3393,9 @@ router.put('/:id/assign-return-driver', protect, async (req, res) => {
       return res.status(400).json({ message: 'No items are approved for return' });
     }
 
-    const RETURN_OTP_EXPIRY_MS = 24 * 60 * 60 * 1000; // 24 hours
     order.returnDriverId = driverId;
-    const isOtpValid = order.returnCustomerOtp && (!order.returnCustomerOtpExpiresAt || new Date() <= new Date(order.returnCustomerOtpExpiresAt));
-    if (!isOtpValid) {
-      order.returnCustomerOtp = generateOTP(6);
-      order.returnCustomerOtpExpiresAt = new Date(Date.now() + RETURN_OTP_EXPIRY_MS);
-      order.returnCustomerOtpAttempts = 0;
-      order.returnCustomerOtpVerifiedAt = null;
-    }
     order.orderStatus = 'Return Driver Assigned';
+    ensureReturnCustomerOtp(order);
 
     const uniqueSellerIds = [...new Set(approvedItems.map(i => i.seller.sellerId.toString()))];
     order.sellerReturnPickups = uniqueSellerIds.map(sId => ({
