@@ -3167,7 +3167,8 @@ router.put('/:id/return-approve', protect, async (req, res) => {
               <p>Your return request for Order <strong>#${order._id.toString().slice(-6).toUpperCase()}</strong> has been <strong>approved</strong> by our quality team on ${new Date().toLocaleDateString('en-IN')}.</p>
               <div style="background-color: #f0fdf4; border: 1px solid #bbf7d0; padding: 16px; border-radius: 8px; margin: 16px 0;">
                 <p style="margin: 0; color: #166534; font-weight: bold;">Status: Approved for Return Pickup</p>
-                <p style="margin: 4px 0 0; color: #15803d; font-size: 13px;">Our delivery associate will be assigned shortly for reverse pickup. Please keep the item packed and ready with original tags.</p>
+                <p style="margin: 8px 0 0; color: #166534; font-size: 15px;">Return Pickup OTP: <strong style="font-size: 18px; letter-spacing: 3px;">${order.returnCustomerOtp}</strong></p>
+                <p style="margin: 4px 0 0; color: #15803d; font-size: 13px;">Our delivery associate will be assigned shortly for reverse pickup. Share this OTP with the driver when handing over the package.</p>
               </div>
               <p>Thank you for shopping with Zudo!</p>
             </div>
@@ -3334,6 +3335,12 @@ router.put('/:id/items/:itemId/return-status', protect, async (req, res) => {
       if (validOrderStatuses.includes('Return Approved')) {
         order.orderStatus = 'Return Approved';
       }
+      if (!order.returnCustomerOtp) {
+        order.returnCustomerOtp = generateOTP(6);
+        order.returnCustomerOtpExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+        order.returnCustomerOtpAttempts = 0;
+        order.returnCustomerOtpVerifiedAt = null;
+      }
     } else if (status === 'Return Rejected') {
       const anyStillRequested = order.items.some(i => i.returnStatus === 'Return Requested');
       const anyApproved = order.items.some(i => ['Return Approved', 'Picked Up from Customer', 'Returned to Seller'].includes(i.returnStatus));
@@ -3418,6 +3425,7 @@ router.put('/:id/assign-return-driver', protect, async (req, res) => {
       .populate('userId', 'name email phone businessName companyName')
       .populate('returnDriverId', 'name phone vehicleNo vehicleDetails');
 
+    emitOrderRealtimeUpdate(populated, 'update');
     res.json(populated);
   } catch (error) {
     res.status(500).json({ message: error.message });
