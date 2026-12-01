@@ -26,7 +26,8 @@ const {
   prepareOrderDeliveryOtp,
   canResendDeliveryOtp,
   verifyOrderDeliveryOtp,
-  dispatchDeliveryOtpNotification
+  dispatchDeliveryOtpNotification,
+  ensureReturnCustomerOtp
 } = require('../utils/otpService');
 const { recordSellerHistoryEvent } = require('../utils/sellerHistory');
 
@@ -944,17 +945,9 @@ router.get('/myorders', protect, async (req, res) => {
       .populate('cashPersonId')
       .sort({ createdAt: -1 });
 
-    // Safeguard: if a return driver is assigned but returnCustomerOtp is missing and unverified, generate one
+    // Safeguard: ensure returnCustomerOtp is generated and preserved whenever an order has an active return awaiting pickup
     for (const ord of orders) {
-      if (
-        ord.returnDriverId &&
-        !ord.returnCustomerOtp &&
-        !ord.returnCustomerOtpVerifiedAt &&
-        ord.orderStatus === 'Return Driver Assigned'
-      ) {
-        ord.returnCustomerOtp = generateOTP(6);
-        ord.returnCustomerOtpExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
-        ord.returnCustomerOtpAttempts = 0;
+      if (ensureReturnCustomerOtp(ord)) {
         await ord.save();
       }
     }
@@ -2299,15 +2292,22 @@ router.get('/:id/track', protect, async (req, res) => {
       return res.status(403).json({ message: 'Not authorized to track this order' });
     }
 
+    if (ensureReturnCustomerOtp(order)) {
+      await order.save();
+    }
+
     const response = {
       orderId: order._id,
       orderStatus: order.orderStatus,
+      returnStatus: order.returnStatus || 'None',
       paymentMethod: order.paymentMethod,
       paymentStatus: order.paymentStatus,
       totalAmount: order.totalAmount,
       shippingAddress: order.shippingAddress,
       deliveryOtp: order.orderStatus === 'Out for Delivery' ? order.deliveryOtp : null,
       deliveryOtpExpiresAt: order.orderStatus === 'Out for Delivery' ? order.deliveryOtpExpiresAt : null,
+      returnCustomerOtp: order.returnCustomerOtp || null,
+      returnCustomerOtpExpiresAt: order.returnCustomerOtpExpiresAt || null,
       createdAt: order.createdAt,
       updatedAt: order.updatedAt
     };
@@ -2982,6 +2982,8 @@ router.post('/:id/items/:itemId/return', protect, async (req, res) => {
       order.orderStatus = 'Return Requested';
     }
 
+    ensureReturnCustomerOtp(order);
+
     const returnRequestedAt = new Date();
     await order.save();
     await recordSellerHistoryEvent(req, order, {
@@ -3047,6 +3049,8 @@ router.post('/:id/return-request', protect, async (req, res) => {
       });
     }
 
+    ensureReturnCustomerOtp(order);
+
     await order.save();
     await recordSellerHistoryEvent(req, order, {
       activityType: 'returns',
@@ -3106,6 +3110,7 @@ router.put('/:id/return-approve', protect, async (req, res) => {
       name: adminUser.name || 'Admin',
       email: adminUser.email || ''
     };
+    ensureReturnCustomerOtp(order);
     // Safely set orderStatus matching the running schema enum
     const validOrderStatuses = OrderModel.schema?.path('orderStatus')?.enumValues || [];
     if (validOrderStatuses.includes('Return Approved')) {
@@ -3162,7 +3167,8 @@ router.put('/:id/return-approve', protect, async (req, res) => {
               <p>Your return request for Order <strong>#${order._id.toString().slice(-6).toUpperCase()}</strong> has been <strong>approved</strong> by our quality team on ${new Date().toLocaleDateString('en-IN')}.</p>
               <div style="background-color: #f0fdf4; border: 1px solid #bbf7d0; padding: 16px; border-radius: 8px; margin: 16px 0;">
                 <p style="margin: 0; color: #166534; font-weight: bold;">Status: Approved for Return Pickup</p>
-                <p style="margin: 4px 0 0; color: #15803d; font-size: 13px;">Our delivery associate will be assigned shortly for reverse pickup. Please keep the item packed and ready with original tags.</p>
+                <p style="margin: 8px 0 0; color: #166534; font-size: 15px;">Return Pickup OTP: <strong style="font-size: 18px; letter-spacing: 3px;">${order.returnCustomerOtp}</strong></p>
+                <p style="margin: 4px 0 0; color: #15803d; font-size: 13px;">Our delivery associate will be assigned shortly for reverse pickup. Share this OTP with the driver when handing over the package.</p>
               </div>
               <p>Thank you for shopping with Zudo!</p>
             </div>
@@ -3329,6 +3335,7 @@ router.put('/:id/items/:itemId/return-status', protect, async (req, res) => {
       if (validOrderStatuses.includes('Return Approved')) {
         order.orderStatus = 'Return Approved';
       }
+      ensureReturnCustomerOtp(order);
     } else if (status === 'Return Rejected') {
       const anyStillRequested = order.items.some(i => i.returnStatus === 'Return Requested');
       const anyApproved = order.items.some(i => ['Return Approved', 'Picked Up from Customer', 'Returned to Seller'].includes(i.returnStatus));
@@ -3386,13 +3393,9 @@ router.put('/:id/assign-return-driver', protect, async (req, res) => {
       return res.status(400).json({ message: 'No items are approved for return' });
     }
 
-    const RETURN_OTP_EXPIRY_MS = 24 * 60 * 60 * 1000; // 24 hours
     order.returnDriverId = driverId;
-    order.returnCustomerOtp = generateOTP(6);
-    order.returnCustomerOtpExpiresAt = new Date(Date.now() + RETURN_OTP_EXPIRY_MS);
-    order.returnCustomerOtpAttempts = 0;
-    order.returnCustomerOtpVerifiedAt = null;
     order.orderStatus = 'Return Driver Assigned';
+    ensureReturnCustomerOtp(order);
 
     const uniqueSellerIds = [...new Set(approvedItems.map(i => i.seller.sellerId.toString()))];
     order.sellerReturnPickups = uniqueSellerIds.map(sId => ({
@@ -3410,6 +3413,7 @@ router.put('/:id/assign-return-driver', protect, async (req, res) => {
       .populate('userId', 'name email phone businessName companyName')
       .populate('returnDriverId', 'name phone vehicleNo vehicleDetails');
 
+    emitOrderRealtimeUpdate(populated, 'update');
     res.json(populated);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -3420,7 +3424,7 @@ router.put('/:id/assign-return-driver', protect, async (req, res) => {
 // @desc    Driver picks up items from customer (Assigned Return Driver or Admin)
 router.put('/:id/return-pickup', protect, async (req, res) => {
   try {
-    const { otp } = req.body;
+    const otp = req.body.otp ?? req.body.returnCustomerOtp ?? req.body.pickupOtp ?? req.body.code;
     const { Order: OrderModel } = getModels(req);
     const order = await OrderModel.findById(req.params.id);
     if (!order) return res.status(404).json({ message: 'Order not found' });
@@ -3498,7 +3502,8 @@ router.put('/:id/return-pickup', protect, async (req, res) => {
 // @desc    Driver drops off items to a specific seller (Assigned Return Driver or Admin)
 router.put('/:id/return-delivery', protect, async (req, res) => {
   try {
-    const { sellerId, otp } = req.body;
+    const { sellerId } = req.body;
+    const otp = req.body.otp ?? req.body.returnOtp ?? req.body.sellerReturnOtp ?? req.body.code;
     const { Order: OrderModel } = getModels(req);
     const order = await OrderModel.findById(req.params.id);
     if (!order) return res.status(404).json({ message: 'Order not found' });

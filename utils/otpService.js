@@ -353,6 +353,60 @@ const verifyOrderDeliveryOtp = (order, inputOtp) => {
   return { success: true };
 };
 
+const AWAITING_PICKUP_ITEM_STATUSES = ['Pending', 'Requested', 'Return Requested', 'Return Approved'];
+const AWAITING_PICKUP_ORDER_STATUSES = ['Return Requested', 'Return Approved', 'Return Driver Assigned'];
+const AWAITING_PICKUP_RETURN_STATUSES = ['Pending', 'Requested', 'Return Requested', 'Approved', 'Return Approved'];
+const POST_PICKUP_ORDER_STATUSES = ['Out for Return', 'Return Picked Up', 'Returned'];
+
+/**
+ * Returns true when an order has an active return request, approval, or
+ * driver assignment awaiting customer pickup OTP verification.
+ */
+const hasActiveReturnAwaitingPickup = (order) => {
+  if (!order) return false;
+  const items = Array.isArray(order.items) ? order.items : [];
+  if (items.some(i => AWAITING_PICKUP_ITEM_STATUSES.includes(i.returnStatus))) {
+    return true;
+  }
+  if (POST_PICKUP_ORDER_STATUSES.includes(order.orderStatus)) {
+    return false;
+  }
+  if (AWAITING_PICKUP_ORDER_STATUSES.includes(order.orderStatus)) {
+    return true;
+  }
+  if (AWAITING_PICKUP_RETURN_STATUSES.includes(order.returnStatus) && !order.returnCustomerOtpVerifiedAt) {
+    return true;
+  }
+  return false;
+};
+
+/**
+ * Returns true if the order currently has a non-empty, unexpired returnCustomerOtp.
+ */
+const isReturnCustomerOtpValid = (order) => {
+  if (!order || !order.returnCustomerOtp) return false;
+  if (order.returnCustomerOtpExpiresAt && new Date() > new Date(order.returnCustomerOtpExpiresAt)) {
+    return false;
+  }
+  return true;
+};
+
+/**
+ * Ensures a valid 6-digit Return Customer OTP is present whenever an order is
+ * awaiting return pickup. Preserves any existing valid OTP without regenerating it.
+ * Returns true if a new OTP was generated, false otherwise.
+ */
+const ensureReturnCustomerOtp = (order) => {
+  if (!hasActiveReturnAwaitingPickup(order)) return false;
+  if (isReturnCustomerOtpValid(order)) return false;
+
+  order.returnCustomerOtp = generate6DigitOTP();
+  order.returnCustomerOtpExpiresAt = new Date(Date.now() + OTP_EXPIRY_HOURS * 60 * 60 * 1000);
+  order.returnCustomerOtpAttempts = 0;
+  order.returnCustomerOtpVerifiedAt = null;
+  return true;
+};
+
 module.exports = {
   OTP_LENGTH,
   OTP_EXPIRY_HOURS,
@@ -365,6 +419,9 @@ module.exports = {
   dispatchDeliveryOtpNotification,
   prepareOrderDeliveryOtp,
   canResendDeliveryOtp,
-  verifyOrderDeliveryOtp
+  verifyOrderDeliveryOtp,
+  hasActiveReturnAwaitingPickup,
+  isReturnCustomerOtpValid,
+  ensureReturnCustomerOtp
 };
 
