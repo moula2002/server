@@ -1011,7 +1011,10 @@ router.get('/myorders', protect, async (req, res) => {
 // @access  Private
 router.get('/admin/all', protect, async (req, res) => {
   try {
-    let orderFilter = {};
+    let orderFilter = {
+      placedBySalesAssociate: { $ne: true },
+      salesAssociateId: null
+    };
     if (req.portal === 'B2B' || req.portal === 'B2C') {
       const { User: UserModel } = getModels(req);
       const userFilter = { role: req.portal.toLowerCase() };
@@ -1091,7 +1094,10 @@ router.get('/admin/pickups', protect, async (req, res) => {
       return res.status(403).json({ message: '403 Forbidden: Admin authorization required' });
     }
 
-    let orderFilter = {};
+    let orderFilter = {
+      placedBySalesAssociate: { $ne: true },
+      salesAssociateId: null
+    };
     if (req.portal === 'B2B' || req.portal === 'B2C') {
       const { User: UserModel } = getModels(req);
       const users = await UserModel.find({ role: req.portal.toLowerCase() }).select('_id');
