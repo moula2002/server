@@ -350,5 +350,40 @@ router.get('/b2b-orders/:id', protect, multiTenant, async (req, res) => {
   }
 });
 
+// @route   DELETE /api/sales/b2b-orders/:id
+// @desc    Delete a B2B Sales Order (Admin only)
+// @access  Private (Admin)
+router.delete('/b2b-orders/:id', protect, multiTenant, async (req, res) => {
+  try {
+    if (!isAdminUser(req)) {
+      return res.status(403).json({ message: 'Access denied. Admin role required to delete Sales Orders.' });
+    }
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid order ID' });
+    }
+
+    const OrderModel = getModel('Order', req);
+    const order = await OrderModel.findOne({ _id: req.params.id, placedBySalesAssociate: true });
+    if (!order) {
+      return res.status(404).json({ message: 'Sales order not found' });
+    }
+
+    await OrderModel.findByIdAndDelete(req.params.id);
+
+    try {
+      const { getIO } = require('../utils/socket');
+      const io = getIO();
+      if (io) {
+        io.emit('data_updated', { model: 'Order', operation: 'delete', orderId: req.params.id });
+      }
+    } catch (e) { /* ignore socket errors */ }
+
+    res.json({ success: true, message: 'Sales order deleted successfully', deletedId: req.params.id });
+  } catch (error) {
+    console.error('[DELETE /api/sales/b2b-orders/:id] Error:', error);
+    res.status(500).json({ message: error.message });
+  }
+});
+
 module.exports = router;
 
