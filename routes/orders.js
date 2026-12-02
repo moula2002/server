@@ -3591,11 +3591,37 @@ router.put('/:id/return-delivery', protect, async (req, res) => {
       return res.status(403).json({ message: '403 Forbidden: Not authorized to complete return drop-off for this order.' });
     }
 
-    const sellerPickup = order.sellerReturnPickups.find(sp => sp.sellerId.toString() === sellerId);
-    if (!sellerPickup) return res.status(400).json({ message: 'Seller return info not found' });
+    const requestedSellerId = sellerId ? String(sellerId).trim() : '';
+    const pickups = Array.isArray(order.sellerReturnPickups) ? order.sellerReturnPickups : [];
+    const pendingPickups = pickups.filter(sp => sp.status !== 'Returned to Seller');
+
+    let sellerPickup = requestedSellerId
+      ? pickups.find(sp => sp.sellerId && sp.sellerId.toString() === requestedSellerId)
+      : null;
+
+    // Driver app's /driver/assigned swaps item.seller.sellerId with customer userId,
+    // so sellerId sent by the driver app may be the customer ID or omitted.
+    if (!sellerPickup && pendingPickups.length > 0) {
+      const cleanOtp = otp ? String(otp).trim() : '';
+      if (cleanOtp) {
+        sellerPickup = pendingPickups.find(sp => sp.returnOtp && String(sp.returnOtp).trim() === cleanOtp) || null;
+      }
+      if (!sellerPickup && pendingPickups.length === 1) {
+        sellerPickup = pendingPickups[0];
+      }
+    }
+
+    if (!sellerPickup) {
+      if (pickups.length > 0 && pendingPickups.length === 0) {
+        return res.status(400).json({ message: 'Return drop-off OTP has already been verified for this order' });
+      }
+      return res.status(400).json({ message: 'Seller return info not found' });
+    }
+
+    const resolvedSellerId = sellerPickup.sellerId ? sellerPickup.sellerId.toString() : requestedSellerId;
 
     const hasPickedUpItems = order.items.some(
-      item => item.returnStatus === 'Picked Up from Customer' && item.seller?.sellerId?.toString() === String(sellerId)
+      item => item.returnStatus === 'Picked Up from Customer' && item.seller?.sellerId?.toString() === resolvedSellerId
     );
     if (!hasPickedUpItems && order.orderStatus !== 'Out for Return') {
       return res.status(400).json({ message: 'Cannot verify seller handover before customer return pickup is completed.' });
@@ -3622,7 +3648,7 @@ router.put('/:id/return-delivery', protect, async (req, res) => {
     sellerPickup.returnOtpVerifiedAt = new Date();
 
     order.items.forEach(item => {
-      if (item.returnStatus === 'Picked Up from Customer' && item.seller.sellerId.toString() === sellerId) {
+      if (item.returnStatus === 'Picked Up from Customer' && item.seller?.sellerId?.toString() === resolvedSellerId) {
         item.returnStatus = 'Returned to Seller';
       }
     });
@@ -3631,7 +3657,7 @@ router.put('/:id/return-delivery', protect, async (req, res) => {
     try {
       const { Product: ProductModel } = getModels(req);
       for (const item of order.items) {
-        if (item.returnStatus === 'Returned to Seller' && item.seller.sellerId.toString() === sellerId) {
+        if (item.returnStatus === 'Returned to Seller' && item.seller?.sellerId?.toString() === resolvedSellerId) {
           await adjustProductStock(ProductModel, item.productId, item.variantSize, item.quantity, order.userId?.role);
         }
       }
@@ -3653,13 +3679,14 @@ router.put('/:id/return-delivery', protect, async (req, res) => {
 
     await order.save();
     await recordSellerHistoryEvent(req, order, {
-      sellerIds: [sellerId],
+      sellerIds: resolvedSellerId ? [resolvedSellerId] : undefined,
       activityType: 'returns',
       activity: 'Returned to Seller',
       status: sellerPickup.status,
       occurredAt: order.updatedAt || new Date(),
       description: 'Returned items delivered to seller'
     });
+    emitOrderRealtimeUpdate(order, 'update');
     res.json(order);
   } catch (error) {
     res.status(500).json({ message: error.message });
