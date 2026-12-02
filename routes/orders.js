@@ -952,7 +952,11 @@ router.get('/myorders', protect, async (req, res) => {
     // Safeguard: ensure returnCustomerOtp is generated and preserved whenever an order has an active return awaiting pickup
     for (const ord of orders) {
       if (ensureReturnCustomerOtp(ord)) {
-        await ord.save();
+        try {
+          await ord.save({ validateModifiedOnly: true });
+        } catch (saveErr) {
+          console.warn('[GET /api/orders/myorders] Could not persist generated returnCustomerOtp:', saveErr.message);
+        }
       }
     }
 
@@ -964,7 +968,6 @@ router.get('/myorders', protect, async (req, res) => {
       return obj;
     });
 
-    console.log('[GET /api/orders/myorders] Final responseOrders:', JSON.stringify(responseOrders));
     res.json(responseOrders);
   } catch (error) {
     console.error('Fetch orders error:', error);
@@ -1469,6 +1472,67 @@ router.get('/driver/history', protect, async (req, res) => {
     }).sort({ updatedAt: -1 });
     res.json(orders);
   } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+});
+
+// @route   GET /api/orders/:id
+// @desc    Get single order details by ID (Customer owner, Admin, or assigned Driver/Cash Collector)
+// @access  Private
+router.get('/:id', protect, async (req, res) => {
+  try {
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid order ID' });
+    }
+
+    const { Order: OrderModel } = getModels(req);
+    const order = await OrderModel.findById(req.params.id)
+      .select('-sellerReturnPickups.returnOtp')
+      .populate('userId', 'name email phone businessName companyName')
+      .populate('driverId', 'name phone vehicleNo vehicleDetails currentLocation')
+      .populate('returnDriverId', 'name phone vehicleNo vehicleDetails')
+      .populate('cashPersonId', 'name phone');
+
+    if (!order) {
+      return res.status(404).json({ message: 'Order not found' });
+    }
+
+    const ownerId = order.userId?._id ? order.userId._id.toString() : order.userId?.toString();
+    const isOwner = ownerId === req.user._id.toString();
+    const isAdmin = !!req.admin || ['super_admin', 'superadmin', 'normal_admin', 'manager', 'logistics', 'sales', 'accounting', 'b2b_admin', 'b2c_admin'].includes(req.user?.role);
+    const isDriver = req.user?.role === 'driver' && (
+      order.driverId?._id?.toString() === req.user._id.toString() ||
+      order.driverId?.toString() === req.user._id.toString() ||
+      order.returnDriverId?._id?.toString() === req.user._id.toString() ||
+      order.returnDriverId?.toString() === req.user._id.toString()
+    );
+    const isCollector = order.cashPersonId?._id?.toString() === req.user._id.toString() || order.cashPersonId?.toString() === req.user._id.toString();
+
+    if (!isOwner && !isAdmin && !isDriver && !isCollector) {
+      return res.status(403).json({ message: 'Not authorized to view this order' });
+    }
+
+    if (ensureReturnCustomerOtp(order)) {
+      try {
+        await order.save({ validateModifiedOnly: true });
+      } catch (saveErr) {
+        console.warn('[GET /api/orders/:id] Could not persist generated returnCustomerOtp:', saveErr.message);
+      }
+    }
+
+    const obj = order.toObject ? order.toObject() : { ...order };
+    if (isDriver && !isAdmin && !isOwner) {
+      obj.deliveryOtp = undefined;
+      obj.returnCustomerOtp = undefined;
+    } else {
+      obj.deliveryOtp = obj.deliveryOtp ?? null;
+      obj.returnCustomerOtp = obj.returnCustomerOtp ?? null;
+      obj.returnCustomerOtpExpiresAt = obj.returnCustomerOtpExpiresAt ?? null;
+    }
+
+    res.json(obj);
+  } catch (error) {
+    console.error('Get order by ID error:', error);
     res.status(500).json({ message: error.message });
   }
 });
