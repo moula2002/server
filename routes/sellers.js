@@ -395,7 +395,11 @@ router.get('/orders', protect, async (req, res) => {
       orConditions.push({ 'items.productId': { $in: productIds } });
     }
 
-    const orders = await OrderModel.find({ $or: orConditions })
+    const orders = await OrderModel.find({
+      placedBySalesAssociate: { $ne: true },
+      salesAssociateId: null,
+      $or: orConditions
+    })
       .populate('userId', 'name email phone') // Populate customer info
       .populate('driverId', 'name phone email') // Populate driver info
       .sort({ createdAt: -1 });
@@ -530,7 +534,11 @@ router.get('/stats', protect, async (req, res) => {
       statsOrConditions.push({ 'items.productId': { $in: productIds } });
     }
 
-    const orders = await OrderModel.find({ $or: statsOrConditions });
+    const orders = await OrderModel.find({
+      placedBySalesAssociate: { $ne: true },
+      salesAssociateId: null,
+      $or: statsOrConditions
+    });
 
     const today = new Date();
     today.setHours(0, 0, 0, 0);
@@ -597,6 +605,8 @@ router.get('/pickups', protect, async (req, res) => {
 
     // Include orders linked directly to this seller as well as older product-only records.
     const orders = await OrderModel.find({
+      placedBySalesAssociate: { $ne: true },
+      salesAssociateId: null,
       orderStatus: {
         $in: ['Pending', 'Packed', 'Confirmed', 'Accepted', 'Processing', 'Assigned', 'Out for Delivery', 'Picked Up', 'Shipped', 'Delivered', 'Partially Returned', 'Returned']
       },
@@ -971,7 +981,11 @@ router.get('/returns', protect, async (req, res) => {
       }
     });
 
-    const orders = await OrderModel.find({ $or: orQuery })
+    const orders = await OrderModel.find({
+      placedBySalesAssociate: { $ne: true },
+      salesAssociateId: null,
+      $or: orQuery
+    })
       .populate('userId', 'name email phone bankDetails')
       .sort({ updatedAt: -1 })
       .lean();

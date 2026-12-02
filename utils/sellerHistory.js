@@ -39,6 +39,7 @@ const getSellerAmount = (order, sellerId) => {
 
 const recordSellerHistoryEvent = async (req, order, event) => {
   try {
+    if (!order || order.placedBySalesAssociate || order.salesAssociateId) return;
     const sellerIds = event.sellerIds?.length
       ? event.sellerIds.map(id => id.toString())
       : getSellerIdsFromOrder(order);

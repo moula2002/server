@@ -46,6 +46,7 @@ const getModels = (req) => {
 };
 
 const getSellerOrderItems = (order, sellerId) => {
+  if (!order || order.placedBySalesAssociate || order.salesAssociateId) return [];
   const sellerIdStr = sellerId.toString();
   return (order.items || []).filter(item => {
     const sellerIds = [item.seller?.sellerId, item.sellerId, item.productId?.sellerId];
@@ -277,7 +278,10 @@ router.get('/orders', protect, async (req, res) => {
 
     const sellerId = req.user._id;
     const { Order: OrderModel, SellerInvoice: InvoiceModel } = getModels(req);
-    const orders = await OrderModel.find({})
+    const orders = await OrderModel.find({
+      placedBySalesAssociate: { $ne: true },
+      salesAssociateId: null
+    })
       .select('_id orderNumber orderId orderRef createdAt userId items')
       .populate('userId', 'name businessName')
       .populate('items.productId', 'sellerId')
@@ -325,6 +329,8 @@ const calculateSellerOrdersForRange = async ({ OrderModel, InvoiceModel, sellerI
   });
 
   const orders = await OrderModel.find({
+    placedBySalesAssociate: { $ne: true },
+    salesAssociateId: null,
     orderStatus: { $in: ['Delivered', 'Partially Returned', 'Returned'] },
     createdAt: { $gte: start, $lte: end }
   }).populate('items.productId').populate('userId', 'name email phone role businessName');
@@ -580,6 +586,8 @@ router.post('/generate', protect, (req, res, next) => {
 
       if (finalOrderIds.length === 0) {
         const allOrdersInRange = await OrderModel.find({
+          placedBySalesAssociate: { $ne: true },
+          salesAssociateId: null,
           orderStatus: { $in: ['Delivered', 'Partially Returned', 'Returned'] },
           createdAt: { $gte: start, $lte: end }
         }).populate('items.productId');

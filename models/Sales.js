@@ -28,4 +28,4 @@ salesSchema.methods.comparePassword = async function(candidatePassword) {
   return await bcrypt.compare(candidatePassword, this.password);
 };
 
-module.exports = mongoose.model('Sales', salesSchema);
+module.exports = mongoose.models.Sales || mongoose.model('Sales', salesSchema);
