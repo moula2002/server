@@ -877,9 +877,11 @@ const handleCreateOrder = async (req, res, options = {}) => {
     }
     // --- End Minimum Bill Check ---
 
-    // Generate Pickup OTPs
+    // Generate Pickup OTPs (Sales Orders are managed by Admin/Sales only — do not create seller pickup entries)
     const globalPickupOtp = generateOTP(6);
-    const uniqueSellerIds = [...new Set(enrichedItems.filter(i => i.seller?.sellerId).map(i => i.seller.sellerId.toString()))];
+    const uniqueSellerIds = isSalesOrder
+      ? []
+      : [...new Set(enrichedItems.filter(i => i.seller?.sellerId).map(i => i.seller.sellerId.toString()))];
     const isMultiSeller = uniqueSellerIds.length > 1;
 
     const sellerPickups = uniqueSellerIds.map(id => ({

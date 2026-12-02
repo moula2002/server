@@ -179,8 +179,86 @@ router.post('/b2b-orders', protect, multiTenant, async (req, res) => {
   });
 });
 
+const resolveSalesExecutivesMap = async (req, salesIds) => {
+  const uniqueIds = [...new Set((salesIds || []).filter(Boolean).map(id => id.toString()))];
+  const map = new Map();
+  if (uniqueIds.length === 0) return map;
+
+  const SalesModel = getModel('Sales', req);
+  const GlobalSales = require('../models/Sales');
+  const LocationModel = getModel('Location', req);
+  const GlobalLocation = require('../models/Location');
+
+  const tryLoad = async (Model, LocModel) => {
+    if (!Model) return;
+    try {
+      const docs = await Model.find({ _id: { $in: uniqueIds } })
+        .select('-password')
+        .lean();
+      for (const doc of docs) {
+        const key = doc._id.toString();
+        if (!map.has(key)) {
+          let branch = null;
+          if (doc.locationId) {
+            const loc = (LocModel ? await LocModel.findById(doc.locationId).select('name city').lean().catch(() => null) : null)
+              || (await GlobalLocation.findById(doc.locationId).select('name city').lean().catch(() => null));
+            if (loc) branch = loc;
+          }
+          map.set(key, {
+            _id: doc._id,
+            name: doc.name || '',
+            email: doc.email || '',
+            phone: doc.phone || '',
+            locationId: branch || doc.locationId || null,
+            branchName: branch ? (branch.city || branch.name || '') : (doc.locationId ? String(doc.locationId) : 'Global'),
+            pincodes: Array.isArray(doc.pincodes) ? doc.pincodes : []
+          });
+        }
+      }
+    } catch (e) { /* ignore fallback lookup errors */ }
+  };
+
+  await tryLoad(SalesModel, LocationModel);
+  if (map.size < uniqueIds.length && GlobalSales && GlobalSales !== SalesModel) {
+    await tryLoad(GlobalSales, GlobalLocation);
+  }
+  return map;
+};
+
+const formatSalesOrder = (orderDoc, salesMap) => {
+  const o = orderDoc.toObject ? orderDoc.toObject() : { ...orderDoc };
+  const user = o.userId && typeof o.userId === 'object' ? o.userId : {};
+  const savedAddr = Array.isArray(user.savedAddresses) && user.savedAddresses[0] ? user.savedAddresses[0] : {};
+  const ship = o.shippingAddress || {};
+  const salesIdStr = o.salesAssociateId ? o.salesAssociateId.toString() : '';
+  const salesExec = salesMap?.get(salesIdStr) || null;
+  const items = Array.isArray(o.items) ? o.items : [];
+
+  const totalProducts = items.length;
+  const totalQuantity = items.reduce((sum, it) => sum + (Number(it.quantity) || 0), 0);
+
+  return {
+    ...o,
+    salesExecutive: salesExec,
+    customerDetails: {
+      _id: user._id || o.userId || null,
+      name: ship.name || user.name || '',
+      businessName: user.businessName || '',
+      phone: ship.phone || user.phone || savedAddr.phone || '',
+      email: user.email || '',
+      address: ship.address || user.businessAddress || savedAddr.address || '',
+      city: ship.city || user.city || savedAddr.city || '',
+      state: ship.state || user.state || savedAddr.state || '',
+      pincode: ship.pincode || user.pincode || savedAddr.pincode || ''
+    },
+    totalProducts,
+    totalQuantity,
+    deliveryStatus: o.orderStatus || 'Pending'
+  };
+};
+
 // @route   GET /api/sales/b2b-orders
-// @desc    List B2B orders placed by sales associates
+// @desc    List B2B orders placed by sales associates with full Sales Executive, Customer & Product details
 // @access  Private (Sales / Admin)
 router.get('/b2b-orders', protect, multiTenant, async (req, res) => {
   try {
@@ -197,13 +275,77 @@ router.get('/b2b-orders', protect, multiTenant, async (req, res) => {
       filter.salesAssociateId = req.query.salesAssociateId;
     }
 
+    if (req.query.orderStatus && req.query.orderStatus !== 'All') {
+      filter.orderStatus = req.query.orderStatus;
+    }
+    if (req.query.deliveryStatus && req.query.deliveryStatus !== 'All') {
+      filter.orderStatus = req.query.deliveryStatus;
+    }
+    if (req.query.paymentStatus && req.query.paymentStatus !== 'All') {
+      filter.paymentStatus = req.query.paymentStatus;
+    }
+    if (req.query.startDate || req.query.endDate) {
+      filter.createdAt = {};
+      if (req.query.startDate) filter.createdAt.$gte = new Date(req.query.startDate);
+      if (req.query.endDate) {
+        const end = new Date(req.query.endDate);
+        end.setHours(23, 59, 59, 999);
+        filter.createdAt.$lte = end;
+      }
+    }
+
     const orders = await OrderModel.find(filter)
-      .populate('userId', 'name businessName phone email')
+      .populate('userId', 'name businessName phone email businessAddress city state pincode savedAddresses')
+      .populate('items.productId', 'name imageUrl image')
       .sort({ createdAt: -1 });
 
-    res.json({ orders });
+    const salesMap = await resolveSalesExecutivesMap(req, orders.map(o => o.salesAssociateId));
+    let formattedOrders = orders.map(o => formatSalesOrder(o, salesMap));
+
+    if (req.query.customerName && String(req.query.customerName).trim()) {
+      const q = String(req.query.customerName).trim().toLowerCase();
+      formattedOrders = formattedOrders.filter(o =>
+        o.customerDetails.name.toLowerCase().includes(q) ||
+        o.customerDetails.businessName.toLowerCase().includes(q)
+      );
+    }
+
+    res.json({ orders: formattedOrders });
   } catch (error) {
     console.error('[GET /api/sales/b2b-orders] Error:', error);
+    res.status(500).json({ message: error.message });
+  }
+});
+
+// @route   GET /api/sales/b2b-orders/:id
+// @desc    Get single B2B Sales Order with full details
+// @access  Private (Owning Sales Executive / Admin)
+router.get('/b2b-orders/:id', protect, multiTenant, async (req, res) => {
+  try {
+    if (!isSalesOrAdmin(req)) {
+      return res.status(403).json({ message: 'Access denied. Sales or Admin role required.' });
+    }
+    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+      return res.status(400).json({ message: 'Invalid order ID' });
+    }
+
+    const OrderModel = getModel('Order', req);
+    const order = await OrderModel.findOne({ _id: req.params.id, placedBySalesAssociate: true })
+      .populate('userId', 'name businessName phone email businessAddress city state pincode savedAddresses')
+      .populate('items.productId', 'name imageUrl image');
+
+    if (!order) {
+      return res.status(404).json({ message: 'Sales order not found' });
+    }
+
+    if (req.user?.role === 'sales' && order.salesAssociateId?.toString() !== req.user._id.toString()) {
+      return res.status(403).json({ message: 'Not authorized to view another sales executive order' });
+    }
+
+    const salesMap = await resolveSalesExecutivesMap(req, [order.salesAssociateId]);
+    res.json({ order: formatSalesOrder(order, salesMap) });
+  } catch (error) {
+    console.error('[GET /api/sales/b2b-orders/:id] Error:', error);
     res.status(500).json({ message: error.message });
   }
 });

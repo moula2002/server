@@ -138,7 +138,11 @@ const loadSellerHistory = async (req, { startDate, endDate, sellerId: explicitSe
   ];
   if (productIds.length) orderSellerClauses.push({ 'items.productId': { $in: productIds } });
 
-  const orderQuery = { $or: orderSellerClauses };
+  const orderQuery = {
+    placedBySalesAssociate: { $ne: true },
+    salesAssociateId: null,
+    $or: orderSellerClauses
+  };
   const dateRange = {};
   if (startDate) dateRange.$gte = startDate;
   if (endDate) dateRange.$lte = endDate;
@@ -195,6 +199,8 @@ const loadSellerHistory = async (req, { startDate, endDate, sellerId: explicitSe
   if (linkedOrderIds.length) {
     const relatedOrders = await OrderModel.find({
       _id: { $in: linkedOrderIds },
+      placedBySalesAssociate: { $ne: true },
+      salesAssociateId: null,
       $or: orderSellerClauses
     })
       .select('_id orderNumber orderRef invoiceNumber userId shippingAddress items totalAmount totalAmountWithoutCommissions sellerItemsNetTotal totalGstAmount paymentStatus paymentMethod paidAt orderStatus createdAt updatedAt deliveredAt cancelledAt cancellationReason returnStatus returnReason returnRequestedAt returnApprovedAt returnRejectedAt sellerPickups pickupCode driverId sellerSettlementStatus sellerSettledAt deliverySlot')
