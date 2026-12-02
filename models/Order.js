@@ -97,6 +97,7 @@ const orderSchema = new mongoose.Schema({
     },
     unit: { type: String, default: null },
     totalProductWeight: { type: Number, default: 0 },
+    note: { type: String, default: null },
     returnStatus: { 
       type: String, 
       enum: ['None', 'Return Requested', 'Return Approved', 'Return Rejected', 'Picked Up from Customer', 'Returned to Seller'], 

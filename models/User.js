@@ -11,7 +11,10 @@ const userSchema = new mongoose.Schema({
   // B2B specific fields
   businessName: { type: String },
   businessAddress: { type: String },
+  city: { type: String },
+  state: { type: String },
   pincode: { type: String },
+  salesAssociateId: { type: mongoose.Schema.Types.ObjectId, ref: 'Sales', default: null },
   gstNumber: { type: String },
   panNumber: { type: String },
   aadhaarNumber: { type: String },
