@@ -456,7 +456,7 @@ router.post('/validate-cart', async (req, res) => {
         });
       }
 
-      const targetSize = item.variantSize || item.selectedPacketSize;
+      const targetSize = item.variantSize || item.selectedPacketSize || item.sizeName;
       const stockInfo = getProductStock(productData, targetSize, role);
       if (stockInfo.stock < qty) {
         errors.push({
@@ -500,9 +500,11 @@ router.post('/validate-cart', async (req, res) => {
 // @route   POST /api/orders
 // @desc    Create new order
 // @access  Private
-router.post('/', protect, async (req, res) => {
+const handleCreateOrder = async (req, res, options = {}) => {
   try {
-    const { items, totalAmount, shippingAddress, paymentMethod, deliverySlot } = req.body;
+    const { items, totalAmount, deliverySlot } = req.body;
+    let shippingAddress = req.body.shippingAddress;
+    const paymentMethod = req.body.paymentMethod || (options.forceSalesOrder ? 'COD' : undefined);
 
     if (!items || items.length === 0) {
       return res.status(400).json({ message: 'No order items' });
@@ -516,7 +518,7 @@ router.post('/', protect, async (req, res) => {
     let isSalesOrder = false;
     let salesAssociateId = null;
 
-    if (req.user.role === 'sales') {
+    if (req.user.role === 'sales' || options.forceSalesOrder) {
       const { customerId } = req.body;
       if (!customerId) {
         return res.status(400).json({ message: 'Customer ID is required when order is placed by Sales Associate' });
@@ -527,10 +529,30 @@ router.post('/', protect, async (req, res) => {
       if (!customer) {
         return res.status(404).json({ message: 'Target customer B2B account not found' });
       }
+      if (req.user.role === 'sales') {
+        const assignedSalesId = customer.salesAssociateId ? customer.salesAssociateId.toString() : null;
+        const userPincodes = Array.isArray(req.user.pincodes) ? req.user.pincodes.map(p => String(p).trim()) : [];
+        const pincodeMatch = !assignedSalesId && customer.pincode && userPincodes.includes(String(customer.pincode).trim());
+        if (assignedSalesId !== req.user._id.toString() && !pincodeMatch) {
+          return res.status(403).json({ message: 'Not authorized to place order for a customer assigned to another sales executive' });
+        }
+      }
       targetUserId = customer._id;
       targetUserRole = customer.role;
       isSalesOrder = true;
-      salesAssociateId = req.user._id;
+      salesAssociateId = req.user.role === 'sales' ? req.user._id : (customer.salesAssociateId || req.user._id);
+
+      if (!shippingAddress || !shippingAddress.address) {
+        const saved = Array.isArray(customer.savedAddresses) && customer.savedAddresses[0];
+        shippingAddress = {
+          name: shippingAddress?.name || saved?.name || customer.name,
+          phone: shippingAddress?.phone || saved?.phone || customer.phone,
+          address: shippingAddress?.address || saved?.address || customer.businessAddress || '',
+          city: shippingAddress?.city || saved?.city || customer.city || '',
+          state: shippingAddress?.state || saved?.state || customer.state || '',
+          pincode: shippingAddress?.pincode || saved?.pincode || customer.pincode || ''
+        };
+      }
     }
 
     // Early deduplication check: prevent accidental double-submission within 5 seconds
@@ -603,7 +625,7 @@ router.post('/', protect, async (req, res) => {
         }
       }
 
-      const targetSize = item.variantSize || item.selectedPacketSize;
+      const targetSize = item.variantSize || item.selectedPacketSize || item.sizeName;
       const stockInfo = getProductStock(productData, targetSize, targetUserRole);
       if (targetSize && !stockInfo.hasVariant) {
         return res.status(400).json({
@@ -634,7 +656,7 @@ router.post('/', protect, async (req, res) => {
       let gstAmount = 0;
       let sellerInfo = null;
 
-      let targetSize = item.variantSize || item.selectedPacketSize || null;
+      let targetSize = item.variantSize || item.selectedPacketSize || item.sizeName || null;
       let basePriceObj = null;
       let rawBasePriceObj = null;
       let enrichedProduct = null;
@@ -820,6 +842,7 @@ router.post('/', protect, async (req, res) => {
         totalMeasurement: breakdown.totalMeasurementQuantity,
         commissionBasis: breakdown.commissionMeasurementUnit,
         image: image,
+        note: item.note ? String(item.note).trim() : null,
         seller: sellerInfo,
         product: {
           name: name || 'Unknown Product',
@@ -931,12 +954,18 @@ router.post('/', protect, async (req, res) => {
       await checkAndNotifyLowStock(result, item, req);
     }
 
+    if (options.wrapOrderResponse) {
+      const obj = createdOrder.toObject ? createdOrder.toObject() : createdOrder;
+      return res.status(201).json({ ...obj, order: createdOrder });
+    }
     res.status(201).json(createdOrder);
   } catch (error) {
     console.error('Order creation error:', error);
     res.status(500).json({ message: error.message });
   }
-});
+};
+
+router.post('/', protect, (req, res) => handleCreateOrder(req, res));
 
 // @route   GET /api/orders/myorders
 // @desc    Get logged in user orders
@@ -1499,7 +1528,8 @@ router.get('/:id', protect, async (req, res) => {
 
     const ownerId = order.userId?._id ? order.userId._id.toString() : order.userId?.toString();
     const isOwner = ownerId === req.user._id.toString();
-    const isAdmin = !!req.admin || ['super_admin', 'superadmin', 'normal_admin', 'manager', 'logistics', 'sales', 'accounting', 'b2b_admin', 'b2c_admin'].includes(req.user?.role);
+    const isAdmin = (!!req.admin && req.admin.role !== 'sales') || ['super_admin', 'superadmin', 'normal_admin', 'manager', 'logistics', 'accounting', 'b2b_admin', 'b2c_admin'].includes(req.user?.role);
+    const isAssignedSales = req.user?.role === 'sales' && order.salesAssociateId?.toString() === req.user._id.toString();
     const isDriver = req.user?.role === 'driver' && (
       order.driverId?._id?.toString() === req.user._id.toString() ||
       order.driverId?.toString() === req.user._id.toString() ||
@@ -1508,7 +1538,7 @@ router.get('/:id', protect, async (req, res) => {
     );
     const isCollector = order.cashPersonId?._id?.toString() === req.user._id.toString() || order.cashPersonId?.toString() === req.user._id.toString();
 
-    if (!isOwner && !isAdmin && !isDriver && !isCollector) {
+    if (!isOwner && !isAdmin && !isAssignedSales && !isDriver && !isCollector) {
       return res.status(403).json({ message: 'Not authorized to view this order' });
     }
 
@@ -2479,7 +2509,7 @@ router.post('/admin/create', protect, async (req, res) => {
         }
       }
 
-      const targetSize = item.variantSize || item.selectedPacketSize;
+      const targetSize = item.variantSize || item.selectedPacketSize || item.sizeName;
       const stockInfo = getProductStock(productData, targetSize, targetUser.role);
       if (targetSize && !stockInfo.hasVariant) {
         return res.status(400).json({
@@ -2517,7 +2547,7 @@ router.post('/admin/create', protect, async (req, res) => {
 
       const variantArray = targetUser.role === 'b2b' ? (enrichedProduct.b2b || []) : (enrichedProduct.b2c || []);
       const rawVariantArray = targetUser.role === 'b2b' ? (pDataObj.b2b || []) : (pDataObj.b2c || []);
-      const targetSize = item.variantSize || item.selectedPacketSize;
+      const targetSize = item.variantSize || item.selectedPacketSize || item.sizeName;
 
       if (targetSize && variantArray.length > 0) {
         const variant = variantArray.find(v => (v.packetSize || v.sizeName) === targetSize);
@@ -2814,7 +2844,7 @@ router.put('/admin/:id/items', protect, async (req, res) => {
 
         const variantArray = userRole === 'b2b' ? (enrichedProduct.b2b || []) : (enrichedProduct.b2c || []);
         const rawVariantArray = userRole === 'b2b' ? (pDataObj.b2b || []) : (pDataObj.b2c || []);
-        const targetSize = item.variantSize || item.selectedPacketSize;
+        const targetSize = item.variantSize || item.selectedPacketSize || item.sizeName;
 
         if (targetSize && variantArray.length > 0) {
           const variant = variantArray.find(v => (v.packetSize || v.sizeName) === targetSize);
@@ -3840,4 +3870,5 @@ router.put('/:id/invoice-number', protect, async (req, res) => {
   }
 });
 
+router.handleCreateOrder = handleCreateOrder;
 module.exports = router;

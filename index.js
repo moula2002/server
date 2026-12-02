@@ -90,6 +90,7 @@ app.use('/api/deliveries', require('./routes/deliveries'));
 app.use('/api/deliveryslots', require('./routes/deliverySlots'));
 app.use('/api/sellers', require('./routes/sellers'));
 app.use('/api/sellers', require('./routes/sellerHistory'));
+app.use('/api/sales', require('./routes/sales'));
 app.use('/api/cash', require('./routes/cash'));
 app.use('/api/cashcollectors', require('./routes/cashCollectors'));
 app.use('/api/cash-collectors', require('./routes/cashCollectors'));
