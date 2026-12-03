@@ -267,7 +267,7 @@ router.get('/b2b-orders', protect, multiTenant, async (req, res) => {
     }
 
     const OrderModel = getModel('Order', req);
-    const filter = { placedBySalesAssociate: true };
+    const filter = { $or: [{ placedBySalesAssociate: true }, { salesAssociateId: { $ne: null } }] };
 
     if (req.user?.role === 'sales') {
       filter.salesAssociateId = req.user._id;

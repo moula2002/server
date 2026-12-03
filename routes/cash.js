@@ -71,14 +71,70 @@ const findModelAndDoc = async (id, req) => {
   return { Model: null, doc: null };
 };
 
+const mongoose = require('mongoose');
+const Order = require('../models/Order');
+
+const filterOutSalesCashLogs = async (transactions, req) => {
+  const list = Array.isArray(transactions) ? transactions : [];
+  const nonSalesTagged = list.filter(t => {
+    if (!t) return false;
+    if (t.salesAssociateId || t.placedBySalesAssociate) return false;
+    const src = String(t.source || t.module || '').toLowerCase();
+    if (src === 'sales') return false;
+    return true;
+  });
+
+  const orderIds = [...new Set(
+    nonSalesTagged
+      .map(t => (t.orderId ? String(t.orderId) : ''))
+      .filter(id => id && mongoose.Types.ObjectId.isValid(id))
+  )];
+
+  if (orderIds.length === 0) return nonSalesTagged;
+
+  const salesOrderIdSet = new Set();
+  const checkOrderModel = async (OrderModel) => {
+    if (!OrderModel) return;
+    try {
+      const salesOrders = await OrderModel.find({
+        _id: { $in: orderIds },
+        $or: [{ placedBySalesAssociate: true }, { salesAssociateId: { $ne: null } }]
+      }).select('_id').lean();
+      for (const so of salesOrders) {
+        salesOrderIdSet.add(String(so._id));
+      }
+    } catch (_) { /* ignore lookup errors */ }
+  };
+
+  if (req.models?.Order) {
+    await checkOrderModel(req.models.Order);
+  } else {
+    await checkOrderModel(Order);
+    // For global aggregation, also check active tenant DBs if any orderIds remain
+    const locIds = [...new Set(nonSalesTagged.map(t => t.locationId).filter(Boolean).map(String))];
+    for (const locId of locIds) {
+      if (salesOrderIdSet.size === orderIds.length) break;
+      try {
+        const conn = await connectDBByLocation(locId);
+        const TenantOrder = conn.models.Order || conn.model('Order', Order.schema);
+        await checkOrderModel(TenantOrder);
+      } catch (_) { /* ignore tenant lookup errors */ }
+    }
+  }
+
+  if (salesOrderIdSet.size === 0) return nonSalesTagged;
+  return nonSalesTagged.filter(t => !t.orderId || !salesOrderIdSet.has(String(t.orderId)));
+};
+
 // @route   GET api/cash
-// @desc    Get all cash transactions (Supports Global Aggregation and Single-Tenant)
+// @desc    Get all cash transactions (Supports Global Aggregation and Single-Tenant, strictly excluding Sales records)
 // @access  Private (Admin)
 router.get('/', protect, requireAdmin, async (req, res) => {
   try {
     if (!req.locationId) {
       const transactions = await aggregateGET('CashCollector', req, {}, ['driverId'], '', { date: -1, createdAt: -1 });
-      return res.json(transactions);
+      const filtered = await filterOutSalesCashLogs(transactions, req);
+      return res.json(filtered);
     }
 
     const CashCollectorModel = req.models?.CashCollector || CashCollector;
@@ -87,8 +143,10 @@ router.get('/', protect, requireAdmin, async (req, res) => {
       .sort({ date: -1, createdAt: -1 })
       .lean();
 
+    const filtered = await filterOutSalesCashLogs(transactions, req);
+
     // Enrich single-tenant transactions with location metadata if not present
-    const enriched = transactions.map(t => ({
+    const enriched = filtered.map(t => ({
       ...t,
       locationId: t.locationId || req.locationId,
       locationName: t.locationName || req.dbName || req.locationId
@@ -154,6 +212,9 @@ router.post('/', protect, requireAdmin, async (req, res) => {
       const orderDoc = await OrderModel.findById(orderId).lean();
       if (!orderDoc) {
         return res.status(404).json({ message: 'Referenced order not found' });
+      }
+      if (orderDoc.placedBySalesAssociate || orderDoc.salesAssociateId) {
+        return res.status(400).json({ message: 'Sales orders are managed in the Sales module and cannot be logged in Cash Management' });
       }
       derivedAmount = Number(orderDoc.codCollectedAmount) || 0;
       derivedStatus = derivedAmount >= (Number(orderDoc.totalAmount) || 0) && (Number(orderDoc.totalAmount) || 0) > 0

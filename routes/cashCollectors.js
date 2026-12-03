@@ -200,6 +200,8 @@ const handleGetAssignedOrders = async (req, res) => {
     const collectorId = req.query.collectorId || req.user._id;
     const OrderModel = req.models?.Order || Order;
     const orders = await OrderModel.find({
+      placedBySalesAssociate: { $ne: true },
+      salesAssociateId: null,
       $or: [{ cashPersonId: collectorId }, { driverId: collectorId }]
     })
       .populate('userId', 'name email phone role businessName companyName')
@@ -316,6 +318,8 @@ router.get('/reconciliation', protect, requireAdminRole, async (req, res) => {
 
     const [orders, collectors, drivers] = await Promise.all([
       OrderModel.find({
+        placedBySalesAssociate: { $ne: true },
+        salesAssociateId: null,
         $or: [
           { cashPersonId: { $ne: null } },
           { paymentMethod: { $in: ['COD', 'cod', 'Cash', 'cash', 'Cash at Delivery', 'UPI at Delivery'] } }
@@ -436,6 +440,9 @@ router.post('/assign', protect, requireAdminRole, async (req, res) => {
     if (!order) {
       return res.status(404).json({ message: 'Order not found' });
     }
+    if (order.placedBySalesAssociate || order.salesAssociateId) {
+      return res.status(400).json({ message: 'Sales orders are managed in the Sales module and cannot be assigned in Cash Management' });
+    }
 
     const expectedAmount = round2(order.totalAmount || 0);
     const collectedAmount = round2(order.codCollectedAmount || 0);
@@ -507,6 +514,9 @@ const handleConfirmCollection = async (req, res) => {
     const order = await OrderModel.findById(orderId);
     if (!order) {
       return res.status(404).json({ message: 'Order not found' });
+    }
+    if (order.placedBySalesAssociate || order.salesAssociateId) {
+      return res.status(400).json({ message: 'Sales orders are managed in the Sales module and cannot be confirmed via Cash Collector' });
     }
 
     const isAdmin = !!req.admin || ['super_admin', 'superadmin', 'normal_admin', 'manager', 'logistics', 'sales', 'accounting', 'b2b_admin', 'b2c_admin'].includes(req.user?.role);
