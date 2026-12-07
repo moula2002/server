@@ -706,6 +706,12 @@ router.get('/pickups', protect, async (req, res) => {
         sellerPickup?.pickupDate ||
         orderObj.scheduledDate ||
         orderObj.pickupDate ||
+        sellerPickup?.pickedUpAt ||
+        orderObj.pickedUpAt ||
+        orderObj.outForDeliveryAt ||
+        orderObj.deliveredAt ||
+        orderObj.updatedAt ||
+        orderObj.createdAt ||
         null;
       orderObj.items = items;
       orderObj.subtotal = subtotal;
