@@ -21,14 +21,14 @@ const upload = multer({
     fileSize: 10 * 1024 * 1024 // 10MB limit per image
   },
   fileFilter: (req, file, cb) => {
-    const allowedTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+    const allowedTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'application/pdf'];
     const ext = (file.originalname || '').split('.').pop()?.toLowerCase();
-    const isAllowedExt = ['jpg', 'jpeg', 'png', 'webp'].includes(ext);
+    const isAllowedExt = ['jpg', 'jpeg', 'png', 'webp', 'pdf'].includes(ext);
 
     if (allowedTypes.includes((file.mimetype || '').toLowerCase()) || isAllowedExt) {
       cb(null, true);
     } else {
-      cb(new Error('Invalid image type. Only JPG, JPEG, PNG, and WEBP are allowed.'));
+      cb(new Error('Invalid file type. Only JPG, JPEG, PNG, WEBP, and PDF files are allowed.'));
     }
   }
 });
