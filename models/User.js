@@ -1,6 +1,24 @@
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
 
+const deliveryAddressSchema = new mongoose.Schema({
+  address: { type: String, required: true },
+  city: { type: String, required: true },
+  state: { type: String, required: true },
+  pincode: { type: String, required: true },
+  lat: Number,
+  lng: Number
+}, { _id: false });
+
+const addressChangeRequestSchema = new mongoose.Schema({
+  proposedAddress: { type: deliveryAddressSchema, required: true },
+  status: { type: String, enum: ['pending', 'approved', 'rejected'], default: 'pending' },
+  requestedAt: { type: Date, required: true },
+  reviewedAt: Date,
+  reviewedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'Admin' },
+  reviewNote: String
+});
+
 const userSchema = new mongoose.Schema({
   name: { type: String, required: true },
   email: { type: String, required: true },
@@ -14,6 +32,9 @@ const userSchema = new mongoose.Schema({
   city: { type: String },
   state: { type: String },
   pincode: { type: String },
+  b2bDeliveryAddress: deliveryAddressSchema,
+  b2bDeliveryPhone: String,
+  b2bAddressChangeRequest: { type: addressChangeRequestSchema, select: false },
   salesAssociateId: { type: mongoose.Schema.Types.ObjectId, ref: 'Sales', default: null },
   gstNumber: { type: String },
   panNumber: { type: String },

@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const mongoose = require('mongoose');
+const { resolveShippingAddress } = require('../utils/b2bDeliveryAddress');
 const { protect } = require('../middleware/auth');
 const sendEmail = require('../utils/email');
 
@@ -517,6 +518,7 @@ const handleCreateOrder = async (req, res, options = {}) => {
     let targetUserRole = req.user.role;
     let isSalesOrder = false;
     let salesAssociateId = null;
+    let targetCustomer = req.user;
 
     if (req.user.role === 'sales' || options.forceSalesOrder) {
       const { customerId } = req.body;
@@ -539,10 +541,11 @@ const handleCreateOrder = async (req, res, options = {}) => {
       }
       targetUserId = customer._id;
       targetUserRole = customer.role;
+      targetCustomer = customer;
       isSalesOrder = true;
       salesAssociateId = req.user.role === 'sales' ? req.user._id : (customer.salesAssociateId || req.user._id);
 
-      if (!shippingAddress || !shippingAddress.address) {
+      if (customer.role !== 'b2b' && (!shippingAddress || !shippingAddress.address)) {
         const saved = Array.isArray(customer.savedAddresses) && customer.savedAddresses[0];
         shippingAddress = {
           name: shippingAddress?.name || saved?.name || customer.name,
@@ -553,6 +556,12 @@ const handleCreateOrder = async (req, res, options = {}) => {
           pincode: shippingAddress?.pincode || saved?.pincode || customer.pincode || ''
         };
       }
+    }
+
+    if (targetUserRole === 'b2b') {
+      const delivery = resolveShippingAddress(targetCustomer, shippingAddress, { checkSnapshot: !isSalesOrder });
+      if (delivery.status) return res.status(delivery.status).json({ message: delivery.message });
+      shippingAddress = delivery.shippingAddress;
     }
 
     // Early deduplication check: prevent accidental double-submission within 5 seconds
@@ -2477,7 +2486,8 @@ router.post('/admin/create', protect, async (req, res) => {
       return res.status(403).json({ message: 'Not authorized, admin only' });
     }
 
-    const { userId, items, shippingAddress, paymentMethod } = req.body;
+    const { userId, items, paymentMethod } = req.body;
+    let { shippingAddress } = req.body;
 
     if (!userId) {
       return res.status(400).json({ message: 'User ID is required' });
@@ -2490,6 +2500,11 @@ router.post('/admin/create', protect, async (req, res) => {
     const targetUser = await UserModel.findById(userId);
     if (!targetUser) {
       return res.status(404).json({ message: 'Customer not found' });
+    }
+    if (targetUser.role === 'b2b') {
+      const delivery = resolveShippingAddress(targetUser, shippingAddress, { checkSnapshot: false });
+      if (delivery.status) return res.status(delivery.status).json({ message: delivery.message });
+      shippingAddress = delivery.shippingAddress;
     }
 
     // Validate stock, quantity, and seller maximum order quantity (MOQ)
