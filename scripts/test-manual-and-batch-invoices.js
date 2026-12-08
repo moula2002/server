@@ -118,11 +118,11 @@ async function run() {
       assert(res.status === 400 && body.message.includes('Number of Invoice'), `Manual invoice without Number of Invoice rejected (400): ${body.message}`);
     }
 
-    // 2d. Valid Manual invoice WITHOUT dates -> 201, startDate=null, endDate=null
+    // 2d. Valid Manual invoice WITHOUT dates -> 201, startDate=null, endDate=null, totalAmount=15450.5
     {
       const uniqueInvNum = `MAN-${Date.now()}`;
       const form = new FormData();
-      form.append('invoices', JSON.stringify([{ isManual: true, serialNumber: '99', invoiceNumber: uniqueInvNum, startDate: null, endDate: null }]));
+      form.append('invoices', JSON.stringify([{ isManual: true, serialNumber: '99', invoiceNumber: uniqueInvNum, totalAmount: 15450.5, startDate: null, endDate: null }]));
       form.append('invoice_0_image_0', new Blob([Buffer.from('%PDF-1.4\n%%EOF')], { type: 'application/pdf' }), 'manual.pdf');
       const res = await fetch(`${baseUrl}/api/seller-invoices/generate-batch`, {
         method: 'POST',
@@ -133,8 +133,8 @@ async function run() {
       const inv = body.invoices?.[0];
       if (inv?._id) createdIds.push(inv._id);
       assert(
-        res.status === 201 && inv && inv.serialNumber === '99' && inv.invoiceNumber === uniqueInvNum && inv.startDate === null && inv.endDate === null,
-        `Manual invoice created (201) with serialNumber="99", invoiceNumber="${uniqueInvNum}", startDate=null, endDate=null`
+        res.status === 201 && inv && inv.serialNumber === '99' && inv.invoiceNumber === uniqueInvNum && inv.startDate === null && inv.endDate === null && inv.totalAmount === 15450.5 && inv.netAmount === 15450.5,
+        `Manual invoice created (201) with serialNumber="99", invoiceNumber="${uniqueInvNum}", totalAmount=15450.5, startDate=null, endDate=null`
       );
     }
 

@@ -1000,6 +1000,15 @@ router.post('/generate-batch', protect, (req, res, next) => {
       item._manualSerial = manualSerial || null;
       item._parsedStart = start;
       item._parsedEnd = end;
+      if (item.totalAmount !== undefined && item.totalAmount !== null && String(item.totalAmount).trim() !== '') {
+        const parsedAmount = Number(item.totalAmount);
+        if (!Number.isFinite(parsedAmount) || parsedAmount < 0) {
+          return res.status(400).json({ message: `Entry #${i + 1}: Invoice amount must be a valid non-negative number.` });
+        }
+        item._manualTotalAmount = parsedAmount;
+      } else {
+        item._manualTotalAmount = null;
+      }
     }
 
     const selectedOrderIds = Array.from(batchOrderIds);
@@ -1081,13 +1090,15 @@ router.post('/generate-batch', protect, (req, res, next) => {
         const rangeResult = await calculateSellerOrdersForRange({ OrderModel, InvoiceModel, sellerId, seller, start, end });
         orderIdsForInvoice = rangeResult.orderIds;
         ordersListForPdf = rangeResult.validOrders;
-        finalTotalAmount = rangeResult.totalAmount;
+        finalTotalAmount = item._manualTotalAmount !== null ? item._manualTotalAmount : rangeResult.totalAmount;
         finalTotalCommission = rangeResult.totalCommission;
         if (rangeResult.validOrders.length === 1) {
           singleOrderId = rangeResult.validOrders[0]._id;
           singleOrderNumber = rangeResult.validOrders[0].orderNumber || null;
           singleOrderRef = rangeResult.validOrders[0].orderRef || null;
         }
+      } else if (item._manualTotalAmount !== null) {
+        finalTotalAmount = item._manualTotalAmount;
       }
 
       const roundedTotalAmount = round2(finalTotalAmount);
