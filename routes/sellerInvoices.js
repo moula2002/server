@@ -998,6 +998,7 @@ router.post('/generate-batch', protect, (req, res, next) => {
       item._computedInvoiceNumber = assignedInvNum;
       item._computedSequenceNumber = assignedSeq;
       item._manualSerial = manualSerial || null;
+      item._isManualEntry = isManualEntry;
       item._parsedStart = start;
       item._parsedEnd = end;
       if (item.totalAmount !== undefined && item.totalAmount !== null && String(item.totalAmount).trim() !== '') {
@@ -1110,6 +1111,7 @@ router.post('/generate-batch', protect, (req, res, next) => {
         sellerName: seller.businessName || seller.storeName || seller.name,
         invoiceNumber: trimmedInvNum,
         serialNumber: item._manualSerial || null,
+        isManual: Boolean(item._isManualEntry),
         invoiceSequenceNumber: numSeq,
         startDate: start,
         endDate: end,
