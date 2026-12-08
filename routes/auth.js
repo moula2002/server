@@ -12,6 +12,13 @@ const { protect, superAdmin } = require('../middleware/auth');
 const { connectDBByLocation, getCentralConn } = require('../utils/db_manager');
 const { seedLocationDB } = require('../utils/db_seeder');
 const { getModel } = require('../utils/model_loader');
+const { parseAddress, parsePhone, getDeliveryAddress } = require('../utils/b2bDeliveryAddress');
+
+const formatSavedAddresses = (user) => {
+  if (user.role !== 'b2b') return user.savedAddresses || [];
+  const { address } = getDeliveryAddress(user);
+  return address ? [address] : [];
+};
 
 // Helper to format user response
 const formatUser = (user) => ({
@@ -28,8 +35,9 @@ const formatUser = (user) => ({
   gstNumber: user.gstNumber,
   panNumber: user.panNumber,
   aadhaarNumber: user.aadhaarNumber,
-  savedAddresses: user.savedAddresses,
+  savedAddresses: formatSavedAddresses(user),
   businessName: user.businessName,
+  businessAddress: user.businessAddress,
   pincode: user.pincode,
   bankDetails: user.bankDetails
 });
@@ -312,6 +320,11 @@ router.post('/register', async (req, res) => {
   try {
     const { name, email, password, role, phone, businessName, gstNumber, panNumber, aadhaarNumber, gstPdf, storePic, pincode } = req.body;
     const UserModel = req.models.User;
+    const deliveryAddress = role === 'b2b' ? parseAddress(req.body.deliveryAddress) : null;
+    const deliveryPhone = role === 'b2b' ? parsePhone(phone) : null;
+    if (role === 'b2b' && (!deliveryAddress || !deliveryPhone)) {
+      return res.status(400).json({ message: 'B2B signup requires a delivery address with a six-digit pincode and a valid contact phone' });
+    }
 
     const userExists = await UserModel.findOne({ email, role: role || 'b2c' });
     if (userExists) return res.status(400).json({ message: 'Account already exists' });
@@ -321,7 +334,14 @@ router.post('/register', async (req, res) => {
       businessName: businessName || '', gstNumber: gstNumber || '',
       panNumber: panNumber || '', aadhaarNumber: aadhaarNumber || '',
       gstPdf: gstPdf || '', storePic: storePic || '',
-      pincode: pincode || '',
+      pincode: deliveryAddress?.pincode || pincode || '',
+      ...(deliveryAddress ? {
+        businessAddress: deliveryAddress.address,
+        city: deliveryAddress.city,
+        state: deliveryAddress.state,
+        b2bDeliveryAddress: deliveryAddress,
+        b2bDeliveryPhone: deliveryPhone
+      } : {}),
       isWaitingApproval: role === 'b2b'
     });
 
@@ -568,7 +588,7 @@ router.post('/b2b-verify-submit', protect, async (req, res) => {
     if (gstNumber) updateFields.gstNumber = gstNumber;
     if (panNumber) updateFields.panNumber = panNumber;
     if (aadhaarNumber) updateFields.aadhaarNumber = aadhaarNumber;
-    if (pincode) updateFields.pincode = pincode;
+    if (pincode && req.user.role !== 'b2b') updateFields.pincode = pincode;
     if (businessName) updateFields.businessName = businessName;
     if (phone) updateFields.phone = phone;
 
@@ -893,6 +913,9 @@ router.put('/profile', protect, async (req, res) => {
       const UserModel = req.models.User;
       const user = await UserModel.findById(req.user._id);
       if (user) {
+        if (user.role === 'b2b' && req.body.savedAddresses !== undefined) {
+          return res.status(403).json({ message: 'Request admin approval to change your B2B delivery address' });
+        }
         user.name = req.body.name || user.name;
         user.phone = req.body.phone || user.phone;
         user.profilePicture = req.body.profilePicture || user.profilePicture;
@@ -967,7 +990,7 @@ router.get('/addresses', protect, async (req, res) => {
     const UserModel = req.models?.User || User;
     const user = await UserModel.findById(req.user._id);
     if (!user) return res.status(404).json({ message: 'User not found' });
-    res.json(user.savedAddresses || []);
+    res.json(formatSavedAddresses(user));
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
@@ -979,6 +1002,9 @@ router.post('/addresses', protect, async (req, res) => {
     const UserModel = req.models?.User || User;
     const user = await UserModel.findById(req.user._id);
     if (!user) return res.status(404).json({ message: 'User not found' });
+    if (user.role === 'b2b') {
+      return res.status(403).json({ message: 'Request admin approval to change your B2B delivery address' });
+    }
 
     const newAddress = req.body;
     if (!user.savedAddresses) user.savedAddresses = [];
@@ -1001,6 +1027,9 @@ router.delete('/addresses/:id', protect, async (req, res) => {
     const UserModel = req.models?.User || User;
     const user = await UserModel.findById(req.user._id);
     if (!user) return res.status(404).json({ message: 'User not found' });
+    if (user.role === 'b2b') {
+      return res.status(403).json({ message: 'Request admin approval to change your B2B delivery address' });
+    }
 
     user.savedAddresses = user.savedAddresses.filter(
       addr => addr._id.toString() !== req.params.id

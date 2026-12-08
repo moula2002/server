@@ -21,14 +21,14 @@ const upload = multer({
     fileSize: 10 * 1024 * 1024 // 10MB limit per image
   },
   fileFilter: (req, file, cb) => {
-    const allowedTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+    const allowedTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp', 'application/pdf'];
     const ext = (file.originalname || '').split('.').pop()?.toLowerCase();
-    const isAllowedExt = ['jpg', 'jpeg', 'png', 'webp'].includes(ext);
+    const isAllowedExt = ['jpg', 'jpeg', 'png', 'webp', 'pdf'].includes(ext);
 
     if (allowedTypes.includes((file.mimetype || '').toLowerCase()) || isAllowedExt) {
       cb(null, true);
     } else {
-      cb(new Error('Invalid image type. Only JPG, JPEG, PNG, and WEBP are allowed.'));
+      cb(new Error('Invalid file type. Only JPG, JPEG, PNG, WEBP, and PDF files are allowed.'));
     }
   }
 });
@@ -772,13 +772,13 @@ router.post('/generate', protect, (req, res, next) => {
         html: `
           <h3>New Invoice Generated</h3>
           <p><strong>Seller:</strong> ${seller.businessName || seller.name}</p>
-          <p><strong>Invoice / Order ID:</strong> #${trimmedInvoiceNumber}</p>
+          <p><strong>Number of Invoice:</strong> ${trimmedInvoiceNumber}</p>
           <p><strong>Date Range:</strong> ${start.toDateString()} to ${end.toDateString()}</p>
           <p><strong>Total Amount:</strong> ₹${roundedTotalAmount}</p>
           <p><strong>Total Commission:</strong> ₹${roundedTotalCommission}</p>
           <p><strong>Net Payable:</strong> ₹${roundedNetAmount}</p>
-          <p><strong>Order(s):</strong> #${orderIdentifierStr}</p>
-          <p><strong>Attached Images:</strong> ${uploadedFiles.length} file(s)</p>
+          <p><strong>S.No / Order(s):</strong> #${orderIdentifierStr}</p>
+          <p><strong>Attached Files:</strong> ${uploadedFiles.length} file(s)</p>
         `,
         attachments: [
           {
