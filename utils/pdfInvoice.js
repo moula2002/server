@@ -207,8 +207,8 @@ const generateSellerInvoicePDF = async ({
 
       const cellWidth = CONTENT_WIDTH / 4;
       const metaLabels = [
-        { label: 'INVOICE NUMBER', val: invoiceNumStr.startsWith('#') || invoiceNumStr.startsWith('INV') ? invoiceNumStr : `#${invoiceNumStr}` },
-        { label: 'ORDER REFERENCE', val: orderRefStr },
+        { label: 'NUMBER OF INVOICE', val: invoiceNumStr.startsWith('#') || invoiceNumStr.startsWith('INV') ? invoiceNumStr : `#${invoiceNumStr}` },
+        { label: 'S.NO / ORDER', val: orderRefStr },
         { label: 'BILLING PERIOD', val: `${startDateStr} - ${endDateStr}` },
         { label: 'SETTLEMENT STATUS', val: (invoice.status || 'Pending').toUpperCase() }
       ];

@@ -772,13 +772,13 @@ router.post('/generate', protect, (req, res, next) => {
         html: `
           <h3>New Invoice Generated</h3>
           <p><strong>Seller:</strong> ${seller.businessName || seller.name}</p>
-          <p><strong>Invoice / Order ID:</strong> #${trimmedInvoiceNumber}</p>
+          <p><strong>Number of Invoice:</strong> ${trimmedInvoiceNumber}</p>
           <p><strong>Date Range:</strong> ${start.toDateString()} to ${end.toDateString()}</p>
           <p><strong>Total Amount:</strong> ₹${roundedTotalAmount}</p>
           <p><strong>Total Commission:</strong> ₹${roundedTotalCommission}</p>
           <p><strong>Net Payable:</strong> ₹${roundedNetAmount}</p>
-          <p><strong>Order(s):</strong> #${orderIdentifierStr}</p>
-          <p><strong>Attached Images:</strong> ${uploadedFiles.length} file(s)</p>
+          <p><strong>S.No / Order(s):</strong> #${orderIdentifierStr}</p>
+          <p><strong>Attached Files:</strong> ${uploadedFiles.length} file(s)</p>
         `,
         attachments: [
           {
