@@ -1679,6 +1679,9 @@ router.put('/:id/assign-cash', protect, async (req, res) => {
     const { Order: OrderModel, CashCollector: CashCollectorModel, Driver: DriverModel, Admin: AdminModel } = getModels(req);
     const order = await OrderModel.findById(req.params.id);
     if (!order) return res.status(404).json({ message: 'Order not found' });
+    if (order.orderStatus !== 'Delivered') {
+      return res.status(400).json({ message: 'Cash Collector can be assigned only after order delivery.' });
+    }
 
     const { cashPersonId } = req.body;
     if (!cashPersonId) {
