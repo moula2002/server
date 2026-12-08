@@ -529,6 +529,21 @@ router.put('/cod-orders/:orderId/status', protect, async (req, res) => {
 
     const prevCollectionStatus = order.codCollectionStatus || 'Not Collected';
     const prevSettlementStatus = order.sellerSettlementStatus || 'Pending';
+    const totalAmount = round2(order.totalAmount);
+    const existingAmount = round2(order.codCollectedAmount);
+    if (codCollectionStatus === 'Partial' || (action === 'MARK_COLLECTED' && codCollectedAmount !== undefined &&
+      (!['number', 'string'].includes(typeof codCollectedAmount) || !String(codCollectedAmount).trim() ||
+        !Number.isFinite(Number(codCollectedAmount)) || round2(codCollectedAmount) !== totalAmount))) {
+      return res.status(400).json({ message: 'COD payments must cover the full order amount' });
+    }
+    if (order.paymentMethod === 'Online' && order.onlineTransactionId && order.onlinePaymentStatus !== 'Failed' &&
+        (codCollectionStatus || ['MARK_COLLECTED', 'MARK_NOT_COLLECTED', 'VERIFY_COLLECTION'].includes(action))) {
+      return res.status(409).json({ message: 'Use online payment verification for this transaction' });
+    }
+    if ((action === 'VERIFY_COLLECTION' || ['Collected', 'Verified'].includes(codCollectionStatus)) &&
+        existingAmount > 0 && existingAmount < totalAmount && action !== 'MARK_COLLECTED') {
+      return res.status(409).json({ message: 'Collect the remaining balance before verifying this payment' });
+    }
     let auditAction = 'STATUS_UPDATED';
     let updatedStatus = '';
 
@@ -539,7 +554,7 @@ router.put('/cod-orders/:orderId/status', protect, async (req, res) => {
 
     if (action === 'MARK_COLLECTED') {
       order.codCollectionStatus = 'Collected';
-      order.codCollectedAmount = Number(codCollectedAmount) || Number(order.totalAmount) || 0;
+      order.codCollectedAmount = totalAmount;
       order.codCollectedAt = new Date();
       order.codCollectedBy = { id: adminInfo.id, name: adminInfo.name, role: 'Admin' };
       order.paymentStatus = 'Completed';
@@ -772,6 +787,7 @@ router.put('/online-orders/:orderId/status', protect, async (req, res) => {
       order.onlinePaymentStatus = 'Verified';
       order.paymentStatus = 'Completed';
       order.onlineVerifiedAt = new Date();
+      order.paidAt = order.paidAt || order.onlineVerifiedAt;
       order.onlineVerifiedBy = adminInfo;
       auditAction = 'ONLINE_VERIFIED';
       updatedStatus = 'Verified';
