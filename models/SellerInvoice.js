@@ -16,6 +16,11 @@ const sellerInvoiceSchema = new mongoose.Schema({
     required: true,
     trim: true
   },
+  serialNumber: {
+    type: String,
+    trim: true,
+    default: null
+  },
   invoiceSequenceNumber: {
     type: Number,
     required: false,
