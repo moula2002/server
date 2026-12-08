@@ -148,6 +148,7 @@ const orderSchema = new mongoose.Schema({
   // COD Payment Management
   codCollectionStatus: {
     type: String,
+    // Keep Partial valid for orders recorded before full balance collection was required.
     enum: ['Not Collected', 'Pending', 'Partial', 'Collected', 'Verified', 'Disputed', 'Failed', 'Cancelled'],
     default: 'Not Collected'
   },

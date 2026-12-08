@@ -427,12 +427,10 @@ router.get('/cash-collections', protect, (req, res) => {
   return cashCollectorsRouter.handleGetAssignedOrders(req, res);
 });
 
-// @route   POST /api/drivers/cash-collections/confirm
-// @desc    Confirm full, partial, or failed/cancelled cash collection from Driver App
-// @access  Private (Assigned Driver or Admin)
-router.post('/cash-collections/confirm', protect, (req, res) => {
-  const cashCollectorsRouter = require('./cashCollectors');
-  return cashCollectorsRouter.handleConfirmCollection(req, res);
-});
+// POST /api/drivers/cash-collections/{pending,cash,online}
+const { recordCollection } = require('./cashCollectors');
+router.post('/cash-collections/pending', protect, recordCollection('pending'));
+router.post('/cash-collections/cash', protect, recordCollection('cash'));
+router.post('/cash-collections/online', protect, recordCollection('online'));
 
 module.exports = router;

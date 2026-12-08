@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const jwt = require('jsonwebtoken');
+const mongoose = require('mongoose');
 const CashCollector = require('../models/CashCollector');
 const Order = require('../models/Order');
 const { protect } = require('../middleware/auth');
@@ -197,12 +198,18 @@ router.get('/profile', protect, async (req, res) => {
 
 const handleGetAssignedOrders = async (req, res) => {
   try {
+    if (!isCollectionAdmin(req) && (
+      !['cash_collector', 'driver'].includes(req.user.role) ||
+      (req.query.collectorId && req.query.collectorId !== req.user._id.toString())
+    )) {
+      return res.status(403).json({ message: 'You can only view your own assigned collections' });
+    }
     const collectorId = req.query.collectorId || req.user._id;
     const OrderModel = req.models?.Order || Order;
     const orders = await OrderModel.find({
       placedBySalesAssociate: { $ne: true },
       salesAssociateId: null,
-      $or: [{ cashPersonId: collectorId }, { driverId: collectorId }]
+      $or: [{ cashPersonId: collectorId }, { cashPersonId: null, driverId: collectorId }]
     })
       .populate('userId', 'name email phone role businessName companyName')
       .populate('driverId', 'name phone vehicleNo vehicleDetails')
@@ -211,17 +218,6 @@ const handleGetAssignedOrders = async (req, res) => {
       .lean();
 
     const enriched = orders.map(o => {
-      const expectedAmount = Math.round((Number(o.totalAmount) || 0) * 100) / 100;
-      const collectedAmount = Math.round((Number(o.codCollectedAmount) || 0) * 100) / 100;
-      const pendingAmount = Math.max(0, Math.round((expectedAmount - collectedAmount) * 100) / 100);
-      let collectionStatus = 'Pending';
-      if (o.orderStatus === 'Cancelled' || o.codCollectionStatus === 'Cancelled' || o.codCollectionStatus === 'Failed') {
-        collectionStatus = o.codCollectionStatus === 'Failed' ? 'Failed' : 'Cancelled';
-      } else if ((expectedAmount > 0 && pendingAmount <= 0) || ['Collected', 'Verified'].includes(o.codCollectionStatus)) {
-        collectionStatus = 'Completed';
-      } else if (collectedAmount > 0 && pendingAmount > 0) {
-        collectionStatus = 'Partial';
-      }
       return {
         ...o,
         orderRef: o.orderRef || (o.orderNumber ? String(o.orderNumber).padStart(5, '0') : o._id.toString().slice(-6).toUpperCase()),
@@ -232,10 +228,8 @@ const handleGetAssignedOrders = async (req, res) => {
           : '',
         customerLat: o.shippingAddress?.lat ?? null,
         customerLng: o.shippingAddress?.lng ?? null,
-        expectedAmount,
-        collectedAmount,
-        pendingAmount,
-        collectionStatus
+        ...getCollectionBalance(o),
+        onlineVerificationPending: isOnlineVerificationPending(o)
       };
     });
 
@@ -250,9 +244,12 @@ const handleGetAssignedOrders = async (req, res) => {
 // @access  Private
 router.get('/assigned-orders', protect, handleGetAssignedOrders);
 
+const isCollectionAdmin = (req) => req.user?.role !== 'cash_collector' && (
+  !!req.admin || ['super_admin', 'superadmin', 'normal_admin', 'manager', 'logistics', 'sales', 'accounting', 'b2b_admin', 'b2c_admin'].includes(req.user?.role)
+);
+
 const requireAdminRole = (req, res, next) => {
-  const isAdmin = !!req.admin || ['super_admin', 'superadmin', 'normal_admin', 'manager', 'logistics', 'sales', 'accounting', 'b2b_admin', 'b2c_admin'].includes(req.user?.role);
-  if (!isAdmin) {
+  if (!isCollectionAdmin(req)) {
     return res.status(403).json({ message: '403 Forbidden: Admin authorization required' });
   }
   next();
@@ -260,21 +257,33 @@ const requireAdminRole = (req, res, next) => {
 
 const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 
-const computeOrderTask = (o) => {
+const isPaymentComplete = (order) =>
+  ['Paid', 'Completed'].includes(order.paymentStatus) ||
+  order.onlinePaymentStatus === 'Verified' ||
+  ['Collected', 'Verified'].includes(order.codCollectionStatus);
+
+const isOnlineVerificationPending = (order) =>
+  order.paymentMethod === 'Online' && Boolean(order.onlineTransactionId) &&
+  order.onlinePaymentStatus !== 'Failed' && !isPaymentComplete(order);
+
+const getCollectionBalance = (o) => {
   const expectedAmount = round2(o.totalAmount || 0);
   const collectedAmount = round2(o.codCollectedAmount || 0);
-  const pendingAmount = Math.max(0, round2(expectedAmount - collectedAmount));
+  const paymentComplete = isPaymentComplete(o);
+  const pendingAmount = paymentComplete ? 0 : Math.max(0, round2(expectedAmount - collectedAmount));
   let collectionStatus = 'Pending';
   if (o.orderStatus === 'Cancelled' || o.codCollectionStatus === 'Cancelled') {
     collectionStatus = 'Cancelled';
   } else if (o.codCollectionStatus === 'Failed' || o.codCollectionStatus === 'Disputed') {
     collectionStatus = 'Failed';
-  } else if ((expectedAmount > 0 && pendingAmount <= 0) || ['Collected', 'Verified'].includes(o.codCollectionStatus)) {
+  } else if (paymentComplete || (expectedAmount > 0 && pendingAmount <= 0)) {
     collectionStatus = 'Completed';
-  } else if (collectedAmount > 0 && pendingAmount > 0) {
-    collectionStatus = 'Partial';
   }
 
+  return { expectedAmount, collectedAmount, pendingAmount, collectionStatus };
+};
+
+const computeOrderTask = (o) => {
   const assignedObj = o.cashPersonId || o.driverId || null;
   const assignedRole = o.cashPersonId ? 'Cash Collector' : (o.driverId ? 'Driver' : null);
 
@@ -284,6 +293,10 @@ const computeOrderTask = (o) => {
     orderStatus: o.orderStatus,
     paymentMethod: o.paymentMethod,
     paymentStatus: o.paymentStatus,
+    onlineTransactionId: o.paymentMethod === 'Online' ? o.onlineTransactionId || null : null,
+    onlinePaymentStatus: o.paymentMethod === 'Online' ? o.onlinePaymentStatus || 'Pending' : null,
+    onlineVerificationPending: isOnlineVerificationPending(o),
+    codRemarks: o.codRemarks || null,
     customerSegment: String(o.userId?.role || '').toLowerCase() === 'b2b' ? 'B2B' : 'B2C',
     customerName: o.userId?.businessName || o.userId?.companyName || o.userId?.name || o.shippingAddress?.name || 'Customer',
     customerPhone: o.userId?.phone || o.shippingAddress?.phone || '',
@@ -296,10 +309,7 @@ const computeOrderTask = (o) => {
     assignedCollectorName: assignedObj?.name || null,
     assignedCollectorPhone: assignedObj?.phone || null,
     assignedRole,
-    expectedAmount,
-    collectedAmount,
-    pendingAmount,
-    collectionStatus,
+    ...getCollectionBalance(o),
     codAssignedAt: o.codAssignedAt || o.updatedAt || o.createdAt,
     codCollectedAt: o.codCollectedAt || null,
     codCollectionHistory: Array.isArray(o.codCollectionHistory) ? o.codCollectionHistory : [],
@@ -352,7 +362,6 @@ router.get('/reconciliation', protect, requireAdminRole, async (req, res) => {
           totalCollected: 0,
           totalPending: 0,
           completedCount: 0,
-          partialCount: 0,
           pendingCount: 0,
           failedCancelledCount: 0,
           overallStatus: 'Idle'
@@ -377,7 +386,6 @@ router.get('/reconciliation', protect, requireAdminRole, async (req, res) => {
       bucket.totalCollected = round2(bucket.totalCollected + t.collectedAmount);
       bucket.totalPending = round2(bucket.totalPending + t.pendingAmount);
       if (t.collectionStatus === 'Completed') bucket.completedCount += 1;
-      else if (t.collectionStatus === 'Partial') bucket.partialCount += 1;
       else if (t.collectionStatus === 'Failed' || t.collectionStatus === 'Cancelled') bucket.failedCancelledCount += 1;
       else bucket.pendingCount += 1;
     }
@@ -386,7 +394,6 @@ router.get('/reconciliation', protect, requireAdminRole, async (req, res) => {
       .map(b => {
         if (b.assignedTasks > 0) {
           if (b.totalPending <= 0 && b.completedCount > 0) b.overallStatus = 'Completed';
-          else if (b.totalCollected > 0 && b.totalPending > 0) b.overallStatus = 'Partial';
           else b.overallStatus = 'Pending';
         }
         return b;
@@ -396,7 +403,7 @@ router.get('/reconciliation', protect, requireAdminRole, async (req, res) => {
     const totalExpectedCash = round2(assignedTasks.reduce((s, t) => s + t.expectedAmount, 0));
     const totalCashCollected = round2(assignedTasks.reduce((s, t) => s + t.collectedAmount, 0));
     const totalPendingCash = round2(assignedTasks.reduce((s, t) => s + t.pendingAmount, 0));
-    const collectionProgress = totalExpectedCash > 0 ? Math.min(100, Math.round((totalCashCollected / totalExpectedCash) * 100)) : 0;
+    const collectionProgress = totalExpectedCash > 0 ? Math.round(((totalExpectedCash - totalPendingCash) / totalExpectedCash) * 100) : 0;
 
     res.json({
       summary: {
@@ -406,13 +413,12 @@ router.get('/reconciliation', protect, requireAdminRole, async (req, res) => {
         collectionProgress,
         totalAssignedTasks: assignedTasks.length,
         completedCount: assignedTasks.filter(t => t.collectionStatus === 'Completed').length,
-        partialCount: assignedTasks.filter(t => t.collectionStatus === 'Partial').length,
         pendingCount: assignedTasks.filter(t => t.collectionStatus === 'Pending').length,
         failedCancelledCount: assignedTasks.filter(t => t.collectionStatus === 'Failed' || t.collectionStatus === 'Cancelled').length
       },
       collectorSummaries,
       tasks: assignedTasks,
-      eligibleOrders: tasks.filter(t => t.collectionStatus !== 'Completed' && t.collectionStatus !== 'Cancelled'),
+      eligibleOrders: tasks.filter(t => t.collectionStatus !== 'Completed' && t.collectionStatus !== 'Cancelled' && !t.onlineVerificationPending),
       collectors: collectors.map(c => ({ _id: c._id, name: c.name, phone: c.phone, email: c.email, type: c.type, status: c.status })),
       drivers: drivers.map(d => ({ _id: d._id, name: d.name, phone: d.phone, vehicleNo: d.vehicleNo || d.vehicleDetails, type: d.type, cashManagement: Boolean(d.cashManagement), wallet: d.wallet || 0 }))
     });
@@ -446,8 +452,11 @@ router.post('/assign', protect, requireAdminRole, async (req, res) => {
 
     const expectedAmount = round2(order.totalAmount || 0);
     const collectedAmount = round2(order.codCollectedAmount || 0);
-    if (order.codCashCredited || (expectedAmount > 0 && collectedAmount >= expectedAmount)) {
+    if (order.codCashCredited || isPaymentComplete(order) || (expectedAmount > 0 && collectedAmount >= expectedAmount)) {
       return res.status(400).json({ message: 'Order cash collection is already completed' });
+    }
+    if (isOnlineVerificationPending(order)) {
+      return res.status(409).json({ message: 'Online payment is awaiting verification' });
     }
     if (order.orderStatus === 'Cancelled') {
       return res.status(400).json({ message: 'Cannot assign cash collection for a cancelled order' });
@@ -500,139 +509,135 @@ router.post('/assign', protect, requireAdminRole, async (req, res) => {
   }
 });
 
-const handleConfirmCollection = async (req, res) => {
+const recordCollection = (method) => async (req, res) => {
+  const { orderId, notes, transactionId } = req.body || {};
+  if (typeof orderId !== 'string' || !mongoose.isObjectIdOrHexString(orderId)) {
+    return res.status(400).json({ message: 'A valid orderId is required' });
+  }
+  const allowedFields = ['orderId', 'notes'];
+  if (method === 'online') allowedFields.push('transactionId');
+  if (Object.keys(req.body).some(key => !allowedFields.includes(key))) {
+    return res.status(400).json({ message: `Only these fields are accepted: ${allowedFields.join(', ')}` });
+  }
+  if (notes !== undefined && typeof notes !== 'string') {
+    return res.status(400).json({ message: 'notes must be a string' });
+  }
+  if (method === 'online' && (typeof transactionId !== 'string' || !transactionId.trim())) {
+    return res.status(400).json({ message: 'transactionId is required for online payments' });
+  }
+
+  const OrderModel = req.models?.Order || Order;
+  const CashCollectorModel = req.models?.CashCollector || CashCollector;
+  const DriverModel = req.models?.Driver || require('../models/Driver');
+
   try {
-    const { orderId, collectedAmount: rawCollectedAmount, action = 'collect', notes = '' } = req.body;
-    if (!orderId) {
-      return res.status(400).json({ message: 'orderId is required' });
-    }
+    const result = await OrderModel.db.transaction(async session => {
+      const order = await OrderModel.findById(orderId).session(session);
+      if (!order) return { status: 404, message: 'Order not found' };
 
-    const OrderModel = req.models?.Order || Order;
-    const CashCollectorModel = req.models?.CashCollector || CashCollector;
-    const DriverModel = req.models?.Driver || require('../models/Driver');
-
-    const order = await OrderModel.findById(orderId);
-    if (!order) {
-      return res.status(404).json({ message: 'Order not found' });
-    }
-    if (order.placedBySalesAssociate || order.salesAssociateId) {
-      return res.status(400).json({ message: 'Sales orders are managed in the Sales module and cannot be confirmed via Cash Collector' });
-    }
-
-    const isAdmin = !!req.admin || ['super_admin', 'superadmin', 'normal_admin', 'manager', 'logistics', 'sales', 'accounting', 'b2b_admin', 'b2c_admin'].includes(req.user?.role);
-    const isAssignedCollector = order.cashPersonId && order.cashPersonId.toString() === req.user._id.toString();
-    const isAssignedDriver = order.driverId && order.driverId.toString() === req.user._id.toString();
-
-    if (!isAdmin && !isAssignedCollector && !isAssignedDriver) {
-      return res.status(403).json({ message: '403 Forbidden: Only the assigned cash collector or driver can confirm this collection' });
-    }
-
-    const expectedAmount = round2(order.totalAmount || 0);
-    const alreadyCollected = round2(order.codCollectedAmount || 0);
-    const remaining = Math.max(0, round2(expectedAmount - alreadyCollected));
-
-    if (action === 'fail' || action === 'cancel') {
-      if (order.codCashCredited || (expectedAmount > 0 && remaining <= 0)) {
-        return res.status(400).json({ message: 'Cannot mark a completed collection as failed or cancelled' });
+      const userId = req.user._id.toString();
+      const isAssignedCollector = req.user.role === 'cash_collector' && order.cashPersonId?.toString() === userId;
+      const isAssignedDriver = req.user.role === 'driver' && !order.cashPersonId && order.driverId?.toString() === userId;
+      if (!isCollectionAdmin(req) && !isAssignedCollector && !isAssignedDriver) {
+        return { status: 403, message: 'You are not assigned to collect payment for this order' };
       }
-      const nextStatus = action === 'cancel' ? 'Cancelled' : 'Failed';
-      order.codCollectionStatus = nextStatus;
-      order.codRemarks = notes || `Marked ${nextStatus} by ${req.user?.name || req.user?.role}`;
-      if (!Array.isArray(order.codCollectionHistory)) order.codCollectionHistory = [];
-      order.codCollectionHistory.push({
-        amount: 0,
-        collectorId: req.user._id,
-        collectorName: req.user?.name || 'Collector',
-        collectorRole: req.user?.role || 'cash_collector',
-        status: nextStatus,
-        notes: notes || `Collection ${nextStatus.toLowerCase()}`,
-        collectedAt: new Date()
-      });
-      await order.save();
-      return res.json({ message: `Collection marked as ${nextStatus}`, task: computeOrderTask(order.toObject()) });
-    }
+      if (order.placedBySalesAssociate || order.salesAssociateId) {
+        return { status: 400, message: 'Sales orders are managed in the Sales module' };
+      }
+      if (['Cancelled', 'Returned', 'Rejected', 'Rejected by Seller'].includes(order.orderStatus) ||
+          ['Cancelled', 'Refunded'].includes(order.paymentStatus) || order.codCollectionStatus === 'Cancelled') {
+        return { status: 409, message: 'Payment cannot be recorded for this order' };
+      }
 
-    if (order.codCashCredited || remaining <= 0) {
-      return res.status(400).json({ message: 'Collection for this order is already completed' });
-    }
+      const { collectedAmount, pendingAmount } = getCollectionBalance(order);
+      if (order.codCashCredited || isPaymentComplete(order) || pendingAmount <= 0) {
+        return { status: 409, message: 'Collection for this order is already completed' };
+      }
+      if (isOnlineVerificationPending(order)) {
+        return { status: 409, message: 'Online payment is awaiting verification' };
+      }
 
-    const amountToCollect = rawCollectedAmount !== undefined && rawCollectedAmount !== null && rawCollectedAmount !== ''
-      ? round2(rawCollectedAmount)
-      : remaining;
+      const now = new Date();
+      const actor = { id: req.user._id, name: req.user.name || 'Collector', role: req.user.role };
+      const fields = { codCollectionStatus: 'Pending', paymentStatus: 'Pending' };
+      if (notes !== undefined) fields.codRemarks = notes.trim();
+      let message = 'Collection marked as pending';
 
-    if (isNaN(amountToCollect) || amountToCollect <= 0) {
-      return res.status(400).json({ message: 'Collected amount must be greater than 0' });
-    }
-    if (amountToCollect > remaining) {
-      return res.status(400).json({ message: `Collected amount (₹${amountToCollect}) cannot exceed pending balance (₹${remaining})` });
-    }
+      if (method === 'cash') {
+        // Credit the outstanding balance once, in the same transaction as the order update.
+        const walletResult = order.cashPersonId
+          ? await CashCollectorModel.updateOne({ _id: order.cashPersonId }, { $inc: { amount: pendingAmount } }, { session })
+          : await DriverModel.updateOne({ _id: order.driverId, cashManagement: true }, { $inc: { wallet: pendingAmount } }, { session });
+        if (!walletResult.matchedCount) {
+          return { status: 409, message: 'Assign a cash collector or a driver with cash management enabled first' };
+        }
 
-    const newTotalCollected = round2(alreadyCollected + amountToCollect);
-    const newPending = Math.max(0, round2(expectedAmount - newTotalCollected));
-    const isFull = newPending <= 0;
+        Object.assign(fields, {
+          codCollectionStatus: 'Collected',
+          codCollectedAmount: round2(collectedAmount + pendingAmount),
+          codCollectedAt: now,
+          codCollectedBy: actor,
+          codCashCredited: true,
+          codCashCreditedAt: now,
+          paymentMethod: 'Cash',
+          paymentStatus: 'Completed',
+          paidAt: now
+        });
+        message = 'Cash collection confirmed';
+      } else if (method === 'online') {
+        if (collectedAmount > 0) {
+          return { status: 409, message: 'This order has cash already recorded. Collect the full remaining balance in cash or contact accounting.' };
+        }
+        Object.assign(fields, {
+          paymentMethod: 'Online',
+          onlineTransactionId: transactionId.trim(),
+          onlinePaymentStatus: 'Pending',
+          onlineVerifiedAt: null,
+          onlineVerifiedBy: null,
+          onlineRemarks: notes?.trim() || '',
+          paidAt: null
+        });
+        message = 'Online payment recorded and awaiting verification';
+      }
 
-    // Atomic compare-and-swap on codCollectedAmount to prevent duplicate concurrent submissions
-    const updatedOrder = await OrderModel.findOneAndUpdate(
-      { _id: order._id, codCashCredited: { $ne: true }, codCollectedAmount: alreadyCollected },
-      {
-        $set: {
-          codCollectedAmount: newTotalCollected,
-          codCollectionStatus: isFull ? 'Collected' : 'Partial',
-          codCollectedAt: new Date(),
-          codCollectedBy: { id: req.user._id, name: req.user?.name || 'Collector', role: req.user?.role || 'cash_collector' },
-          ...(isFull ? { paymentMethod: 'Cash', paymentStatus: 'Completed', paidAt: new Date(), codCashCredited: true, codCashCreditedAt: new Date() } : {})
-        },
+      const updatedOrder = await OrderModel.findByIdAndUpdate(order._id, {
+        $set: fields,
         $push: {
           codCollectionHistory: {
-            amount: amountToCollect,
-            collectorId: req.user._id,
-            collectorName: req.user?.name || 'Collector',
-            collectorRole: req.user?.role || 'cash_collector',
-            status: isFull ? 'Completed' : 'Partial',
-            notes: notes || (isFull ? 'Full cash collected' : `Partial collection of ₹${amountToCollect}`),
-            collectedAt: new Date()
+            amount: method === 'cash' ? pendingAmount : 0,
+            collectorId: actor.id,
+            collectorName: actor.name,
+            collectorRole: actor.role,
+            status: method === 'cash' ? 'Completed' : method === 'online' ? 'Online Pending Verification' : 'Pending',
+            notes: notes?.trim() || '',
+            collectedAt: now
           }
         }
-      },
-      { returnDocument: 'after' }
-    )
-      .populate('userId', 'name email phone role businessName companyName')
-      .populate('cashPersonId', 'name phone email type')
-      .populate('driverId', 'name phone vehicleNo');
-
-    if (!updatedOrder) {
-      return res.status(409).json({ message: 'Collection was already updated by another request. Please refresh.' });
-    }
-
-    // Credit incremental cash collected to assigned CashCollector or eligible Driver wallet
-    if (updatedOrder.cashPersonId?._id || updatedOrder.cashPersonId) {
-      const cpId = updatedOrder.cashPersonId._id || updatedOrder.cashPersonId;
-      await CashCollectorModel.findByIdAndUpdate(cpId, { $inc: { amount: amountToCollect } });
-    } else if (updatedOrder.driverId?._id || updatedOrder.driverId) {
-      const drvId = updatedOrder.driverId._id || updatedOrder.driverId;
-      const drv = await DriverModel.findById(drvId).select('cashManagement');
-      if (drv && drv.cashManagement) {
-        await DriverModel.findByIdAndUpdate(drvId, { $inc: { wallet: amountToCollect } });
-      }
-    }
-
-    res.json({
-      message: isFull ? `Full collection of ₹${amountToCollect} confirmed` : `Partial collection of ₹${amountToCollect} recorded. Pending: ₹${newPending}`,
-      task: computeOrderTask(updatedOrder.toObject())
+      }, { session, returnDocument: 'after', runValidators: true });
+      return { message, order: updatedOrder };
     });
+
+    if (result.status) return res.status(result.status).json({ message: result.message });
+
+    await result.order.populate([
+      { path: 'userId', select: 'name email phone role businessName companyName' },
+      { path: 'cashPersonId', select: 'name phone email type' },
+      { path: 'driverId', select: 'name phone vehicleNo' }
+    ]);
+    res.json({ message: result.message, task: computeOrderTask(result.order.toObject()) });
   } catch (error) {
-    console.error('Confirm collection error:', error);
-    res.status(500).json({ message: error.message });
+    console.error('Record collection error:', error.name, error.code);
+    res.status(500).json({ message: 'Could not record collection' });
   }
 };
 
-// @route   POST /api/cashcollectors/confirm-collection
-// @desc    Confirm full, partial, or failed/cancelled cash collection from Cash Collector / Driver app
-// @access  Private (Assigned Cash Collector, Assigned Driver, or Admin)
-router.post('/confirm-collection', protect, handleConfirmCollection);
+// POST /api/cashcollectors/collections/{pending,cash,online}
+router.post('/collections/pending', protect, recordCollection('pending'));
+router.post('/collections/cash', protect, recordCollection('cash'));
+router.post('/collections/online', protect, recordCollection('online'));
 
 router.handleGetAssignedOrders = handleGetAssignedOrders;
-router.handleConfirmCollection = handleConfirmCollection;
+router.recordCollection = recordCollection;
 
 // @route   GET /api/cashcollectors
 // @desc    Get all cash collectors (supports global multi-tenant aggregation & single-tenant)

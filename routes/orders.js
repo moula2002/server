@@ -2114,6 +2114,17 @@ router.put('/:id/payment', protect, async (req, res) => {
       return res.status(403).json({ message: '403 Forbidden: Only Admin or Assigned Driver can update payment status or record cash collection' });
     }
 
+    if (typeof paymentStatus === 'string' && /^partial/i.test(paymentStatus.trim())) {
+      return res.status(400).json({ message: 'Partial payments are no longer supported' });
+    }
+    if ((isCash || paymentStatus) && order.paymentMethod === 'Online' &&
+        order.onlineTransactionId && order.onlinePaymentStatus !== 'Failed') {
+      return res.status(409).json({ message: 'Use online payment verification for this transaction' });
+    }
+    if (isCash && !order.codCashCredited && order.codCollectedAmount > 0) {
+      return res.status(409).json({ message: 'Use the cash collection route to record the remaining balance' });
+    }
+
     const previousPaymentStatus = order.paymentStatus;
 
     if (paymentScreenshot) order.paymentScreenshot = paymentScreenshot;
@@ -2122,10 +2133,21 @@ router.put('/:id/payment', protect, async (req, res) => {
     // Handle Cash Payment logic atomically (prevent duplicate credits)
     if (isCash) {
       const creditClaim = await OrderModel.findOneAndUpdate(
-        { _id: order._id, codCashCredited: { $ne: true } },
+        {
+          _id: order._id,
+          codCashCredited: { $ne: true },
+          $nor: [
+            { codCollectedAmount: { $gt: 0 } },
+            { paymentMethod: 'Online', onlineTransactionId: { $type: 'string', $ne: '' }, onlinePaymentStatus: { $ne: 'Failed' } }
+          ]
+        },
         { $set: { codCashCredited: true, codCashCreditedAt: new Date() } },
         { returnDocument: 'after' }
       );
+
+      if (!creditClaim && !order.codCashCredited) {
+        return res.status(409).json({ message: 'Payment was updated by another request. Refresh the order.' });
+      }
 
       if (creditClaim) {
         if (order.cashPersonId) {
