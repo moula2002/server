@@ -1000,6 +1000,15 @@ router.post('/generate-batch', protect, (req, res, next) => {
       item._manualSerial = manualSerial || null;
       item._parsedStart = start;
       item._parsedEnd = end;
+      if (item.totalAmount !== undefined && item.totalAmount !== null && String(item.totalAmount).trim() !== '') {
+        const parsedAmount = Number(item.totalAmount);
+        if (!Number.isFinite(parsedAmount) || parsedAmount < 0) {
+          return res.status(400).json({ message: `Entry #${i + 1}: Invoice amount must be a valid non-negative number.` });
+        }
+        item._manualTotalAmount = parsedAmount;
+      } else {
+        item._manualTotalAmount = null;
+      }
     }
 
     const selectedOrderIds = Array.from(batchOrderIds);
@@ -1081,13 +1090,15 @@ router.post('/generate-batch', protect, (req, res, next) => {
         const rangeResult = await calculateSellerOrdersForRange({ OrderModel, InvoiceModel, sellerId, seller, start, end });
         orderIdsForInvoice = rangeResult.orderIds;
         ordersListForPdf = rangeResult.validOrders;
-        finalTotalAmount = rangeResult.totalAmount;
+        finalTotalAmount = item._manualTotalAmount !== null ? item._manualTotalAmount : rangeResult.totalAmount;
         finalTotalCommission = rangeResult.totalCommission;
         if (rangeResult.validOrders.length === 1) {
           singleOrderId = rangeResult.validOrders[0]._id;
           singleOrderNumber = rangeResult.validOrders[0].orderNumber || null;
           singleOrderRef = rangeResult.validOrders[0].orderRef || null;
         }
+      } else if (item._manualTotalAmount !== null) {
+        finalTotalAmount = item._manualTotalAmount;
       }
 
       const roundedTotalAmount = round2(finalTotalAmount);
@@ -1200,7 +1211,9 @@ router.post('/generate-batch', protect, (req, res, next) => {
         filename: d.filename,
         originalName: d.originalName,
         mimeType: d.mimeType,
-        size: d.fileSize || d.size
+        fileType: d.mimeType,
+        size: d.fileSize || d.size,
+        fileUrl: `/api/seller-invoices/${newInvoice._id}/images/${d._id}`
       }));
       createdInvoices.push(invObj);
     }
@@ -1253,7 +1266,11 @@ router.get('/:id/images', protect, async (req, res) => {
       }]);
     }
 
-    res.json(images || []);
+    res.json((images || []).map(img => ({
+      ...img,
+      fileType: img.mimeType,
+      fileUrl: `/api/seller-invoices/${invoice._id}/images/${img._id}`
+    })));
   } catch (error) {
     console.error('Error fetching invoice images list:', error);
     res.status(500).json({ message: error.message });
@@ -1304,9 +1321,10 @@ router.get('/:id/images/:imageId', protectImage, async (req, res) => {
       return res.status(404).json({ message: 'Image not found' });
     }
 
+    const isDownload = req.query.download === '1' || req.query.download === 'true';
     res.setHeader('Content-Type', mimeType);
     res.setHeader('Content-Length', binaryData.length);
-    res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+    res.setHeader('Content-Disposition', `${isDownload ? 'attachment' : 'inline'}; filename="${filename}"`);
     res.setHeader('Cache-Control', 'private, max-age=86400');
     return res.send(binaryData);
   } catch (error) {
@@ -1355,9 +1373,10 @@ router.get('/:id/image', protectImage, async (req, res) => {
       return res.status(404).json({ message: 'No image uploaded for this invoice' });
     }
 
+    const isDownload = req.query.download === '1' || req.query.download === 'true';
     res.setHeader('Content-Type', mimeType);
     res.setHeader('Content-Length', binaryData.length);
-    res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
+    res.setHeader('Content-Disposition', `${isDownload ? 'attachment' : 'inline'}; filename="${filename}"`);
     res.setHeader('Cache-Control', 'private, max-age=86400');
     return res.send(binaryData);
   } catch (error) {
@@ -1506,6 +1525,25 @@ router.get('/admin/all', protect, async (req, res) => {
           .select('_id invoiceId filename originalName mimeType size fileSize createdAt')
           .sort({ createdAt: 1 })
           .lean();
+        if (!req.locationId) {
+          const connections = getTenantConnections();
+          const seenImgIds = new Set(allImages.map(img => img._id.toString()));
+          for (const tenantConn of Object.values(connections)) {
+            try {
+              const TenantImg = tenantConn.models.InvoiceImage || tenantConn.model('InvoiceImage', InvoiceImage.schema);
+              const tenantImgs = await TenantImg.find({ invoiceId: { $in: invoiceIds } })
+                .select('_id invoiceId filename originalName mimeType size fileSize createdAt')
+                .sort({ createdAt: 1 })
+                .lean();
+              for (const ti of tenantImgs) {
+                if (!seenImgIds.has(ti._id.toString())) {
+                  seenImgIds.add(ti._id.toString());
+                  allImages.push(ti);
+                }
+              }
+            } catch (tenantErr) {}
+          }
+        }
       } catch (imgErr) {
         console.warn('Could not query InvoiceImageModel for admin:', imgErr.message);
       }
@@ -1520,7 +1558,9 @@ router.get('/admin/all', protect, async (req, res) => {
             filename: img.filename,
             originalName: img.originalName,
             mimeType: img.mimeType,
-            size: img.fileSize || img.size
+            fileType: img.mimeType,
+            size: img.fileSize || img.size,
+            fileUrl: `/api/seller-invoices/${invId}/images/${img._id}`
           });
         }
       });
