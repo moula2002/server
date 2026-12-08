@@ -178,32 +178,32 @@ const generateSellerInvoicePDF = async ({
 
       doc.strokeColor(borderColor).lineWidth(1).moveTo(PAGE_LEFT, 72).lineTo(PAGE_RIGHT, 72).stroke();
 
-      // 2. Company & Seller Details
+      // 2. Seller (FROM) & Platform (BILL TO) Details
       const infoY = 78;
-      doc.fontSize(8).font('Helvetica-Bold').fillColor(primaryColor).text('FROM (PLATFORM):', PAGE_LEFT, infoY, { lineBreak: false });
-      doc.font('Helvetica-Bold').fontSize(9).fillColor(secondaryColor).text('SNB TRADING.CO (ZUDO PLATFORM)', PAGE_LEFT, infoY + 11, { lineBreak: false });
+      doc.fontSize(8).font('Helvetica-Bold').fillColor(primaryColor).text('FROM (SELLER):', PAGE_LEFT, infoY, { lineBreak: false });
+      doc.font('Helvetica-Bold').fontSize(9).fillColor(secondaryColor).text(sellerBusiness, PAGE_LEFT, infoY + 11, { width: 275, lineBreak: false });
       doc.font('Helvetica').fontSize(7.5).fillColor(mutedColor);
-      doc.text('307 Ashrya Layout, Vishweshwaria 7th Block, Bengaluru, KA - 560091', PAGE_LEFT, infoY + 22, { lineBreak: false });
-      doc.font('Helvetica-Bold').fillColor(secondaryColor).text('GSTIN: ', PAGE_LEFT, infoY + 32, { continued: true, lineBreak: false });
-      doc.font('Helvetica').fillColor(mutedColor).text('29BQHPG3242G1ZYNO', { lineBreak: false });
 
-      const col2Left = 320;
-      doc.fontSize(8).font('Helvetica-Bold').fillColor(primaryColor).text('BILL TO (SELLER):', col2Left, infoY, { lineBreak: false });
-      doc.font('Helvetica-Bold').fontSize(9).fillColor(secondaryColor).text(sellerBusiness, col2Left, infoY + 11, { width: 251, lineBreak: false });
-      doc.font('Helvetica').fontSize(7.5).fillColor(mutedColor);
-      
       let sellerDetailsStr = '';
       if (seller?.name && seller.name !== sellerBusiness) {
         sellerDetailsStr += `Contact: ${seller.name}  •  `;
       }
       sellerDetailsStr += `Email: ${seller?.email || 'N/A'}`;
-      doc.text(sellerDetailsStr, col2Left, infoY + 22, { width: 251, lineBreak: false });
+      doc.text(sellerDetailsStr, PAGE_LEFT, infoY + 22, { width: 275, lineBreak: false });
 
       let sellerSubStr = `Phone: ${seller?.phone || 'N/A'}`;
       if (seller?.gstNumber) {
         sellerSubStr += `  •  GSTIN: ${seller.gstNumber}`;
       }
-      doc.text(sellerSubStr, col2Left, infoY + 32, { width: 251, lineBreak: false });
+      doc.text(sellerSubStr, PAGE_LEFT, infoY + 32, { width: 275, lineBreak: false });
+
+      const col2Left = 320;
+      doc.fontSize(8).font('Helvetica-Bold').fillColor(primaryColor).text('BILL TO (PLATFORM):', col2Left, infoY, { lineBreak: false });
+      doc.font('Helvetica-Bold').fontSize(9).fillColor(secondaryColor).text('SNB TRADING.CO (ZUDO PLATFORM)', col2Left, infoY + 11, { width: 251, lineBreak: false });
+      doc.font('Helvetica').fontSize(7.5).fillColor(mutedColor);
+      doc.text('307 Ashrya Layout, Vishweshwaria 7th Block, Bengaluru, KA - 560091', col2Left, infoY + 22, { width: 251, lineBreak: false });
+      doc.font('Helvetica-Bold').fillColor(secondaryColor).text('GSTIN: ', col2Left, infoY + 32, { continued: true, lineBreak: false });
+      doc.font('Helvetica').fillColor(mutedColor).text('29BQHPG3242G1ZYNO', { lineBreak: false });
 
       // 3. Invoice Meta Strip
       const metaBoxY = 126;
