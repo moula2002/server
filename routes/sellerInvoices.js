@@ -896,18 +896,34 @@ router.post('/generate-batch', protect, (req, res, next) => {
       const item = invoicesMetadata[i];
       const reqOrderId = item.orderId || item.orderNumber || null;
       const manualSerial = (item.serialNumber ?? item.sNo ?? item.sno ?? '').toString().trim();
+      const isManualEntry = Boolean(item.isManual || (!reqOrderId && manualSerial));
 
       if (!reqOrderId && !manualSerial) {
         return res.status(400).json({ message: `Entry #${i + 1}: Please enter S.No.` });
       }
 
-      const start = new Date(item.startDate);
-      const end = new Date(item.endDate);
-      if (!item.startDate || !item.endDate || Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
-        return res.status(400).json({ message: `Entry #${i + 1} must have valid Start Date and End Date values.` });
-      }
-      if (start > end) {
-        return res.status(400).json({ message: `Entry #${i + 1} Start Date cannot be after End Date.` });
+      const hasStart = item.startDate !== undefined && item.startDate !== null && String(item.startDate).trim() !== '';
+      const hasEnd = item.endDate !== undefined && item.endDate !== null && String(item.endDate).trim() !== '';
+      const start = hasStart ? new Date(item.startDate) : null;
+      const end = hasEnd ? new Date(item.endDate) : null;
+
+      if (!isManualEntry) {
+        if (!hasStart || !hasEnd || Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) {
+          return res.status(400).json({ message: `Entry #${i + 1} must have valid Start Date and End Date values.` });
+        }
+        if (start > end) {
+          return res.status(400).json({ message: `Entry #${i + 1} Start Date cannot be after End Date.` });
+        }
+      } else {
+        if (hasStart && Number.isNaN(start.getTime())) {
+          return res.status(400).json({ message: `Entry #${i + 1} Start Date is invalid.` });
+        }
+        if (hasEnd && Number.isNaN(end.getTime())) {
+          return res.status(400).json({ message: `Entry #${i + 1} End Date is invalid.` });
+        }
+        if (start && end && start > end) {
+          return res.status(400).json({ message: `Entry #${i + 1} Start Date cannot be after End Date.` });
+        }
       }
 
       if (reqOrderId) {
@@ -950,6 +966,14 @@ router.post('/generate-batch', protect, (req, res, next) => {
         return res.status(400).json({ message: `Entry #${i + 1}: Please enter Number of Invoice.` });
       }
 
+      const itemFiles = filesByInvoiceIndex[i] || [];
+      if (isManualEntry && itemFiles.length === 0) {
+        return res.status(400).json({ message: `Entry #${i + 1}: Please upload at least 1 invoice file.` });
+      }
+      if (itemFiles.length > 5) {
+        return res.status(400).json({ message: `Entry #${i + 1} exceeds the maximum of 5 files.` });
+      }
+
       let assignedInvNum = '';
       let assignedSeq = 0;
       if (item.invoiceNumber && item.invoiceNumber.toString().trim()) {
@@ -974,11 +998,8 @@ router.post('/generate-batch', protect, (req, res, next) => {
       item._computedInvoiceNumber = assignedInvNum;
       item._computedSequenceNumber = assignedSeq;
       item._manualSerial = manualSerial || null;
-
-      const itemFiles = filesByInvoiceIndex[i] || [];
-      if (itemFiles.length > 5) {
-        return res.status(400).json({ message: `Entry #${i + 1} exceeds the maximum of 5 files.` });
-      }
+      item._parsedStart = start;
+      item._parsedEnd = end;
     }
 
     const selectedOrderIds = Array.from(batchOrderIds);
@@ -1008,15 +1029,16 @@ router.post('/generate-batch', protect, (req, res, next) => {
       const trimmedInvNum = item._computedInvoiceNumber;
       const numSeq = item._computedSequenceNumber;
 
-      const start = new Date(item.startDate);
-      const end = new Date(item.endDate);
-      end.setHours(23, 59, 59, 999);
+      const start = item._parsedStart || null;
+      const end = item._parsedEnd || null;
+      if (end) end.setHours(23, 59, 59, 999);
 
       const itemFiles = filesByInvoiceIndex[i] || [];
 
       let finalTotalAmount = 0;
       let finalTotalCommission = 0;
       let orderIdsForInvoice = [];
+      let ordersListForPdf = [];
       let singleOrderId = null;
       let singleOrderNumber = null;
       let singleOrderRef = null;
@@ -1051,12 +1073,14 @@ router.post('/generate-batch', protect, (req, res, next) => {
           }
         });
         orderIdsForInvoice = [targetOrder._id];
+        ordersListForPdf = [targetOrder];
         singleOrderId = targetOrder._id;
         singleOrderNumber = targetOrder.orderNumber || null;
         singleOrderRef = targetOrder.orderRef || null;
-      } else {
+      } else if (start && end) {
         const rangeResult = await calculateSellerOrdersForRange({ OrderModel, InvoiceModel, sellerId, seller, start, end });
         orderIdsForInvoice = rangeResult.orderIds;
+        ordersListForPdf = rangeResult.validOrders;
         finalTotalAmount = rangeResult.totalAmount;
         finalTotalCommission = rangeResult.totalCommission;
         if (rangeResult.validOrders.length === 1) {
@@ -1135,7 +1159,7 @@ router.post('/generate-batch', protect, (req, res, next) => {
         const pdfBuffer = await generateSellerInvoicePDF({
           invoice: newInvoice,
           seller,
-          orders: [targetOrder],
+          orders: ordersListForPdf,
           images: savedDocs.map(img => ({
             data: img.data || img.imageData,
             mimeType: img.mimeType,
@@ -1151,10 +1175,10 @@ router.post('/generate-batch', protect, (req, res, next) => {
             <h3>New Invoice Generated (Batch)</h3>
             <p><strong>Seller:</strong> ${seller.businessName || seller.name}</p>
             <p><strong>Invoice Number:</strong> ${trimmedInvNum}</p>
-            <p><strong>Date Range:</strong> ${start.toDateString()} to ${end.toDateString()}</p>
+            <p><strong>Date Range:</strong> ${start && end ? `${start.toDateString()} to ${end.toDateString()}` : '—'}</p>
             <p><strong>Net Payable:</strong> ₹${roundedNetAmount}</p>
-            <p><strong>Total Orders:</strong> 1</p>
-            <p><strong>Attached Images:</strong> ${itemFiles.length} file(s)</p>
+            <p><strong>Total Orders:</strong> ${orderIdsForInvoice.length}</p>
+            <p><strong>Attached Files:</strong> ${itemFiles.length} file(s)</p>
           `,
           attachments: [
             {

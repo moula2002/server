@@ -129,12 +129,17 @@ const generateSellerInvoicePDF = async ({
       const generatedDateStr = new Date(invoice.createdAt || Date.now()).toLocaleDateString('en-IN', {
         day: '2-digit', month: 'short', year: 'numeric'
       });
-      const startDateStr = new Date(invoice.startDate || Date.now()).toLocaleDateString('en-IN', {
-        day: '2-digit', month: 'short', year: 'numeric'
-      });
-      const endDateStr = new Date(invoice.endDate || Date.now()).toLocaleDateString('en-IN', {
-        day: '2-digit', month: 'short', year: 'numeric'
-      });
+      const startDateStr = invoice.startDate
+        ? new Date(invoice.startDate).toLocaleDateString('en-IN', {
+            day: '2-digit', month: 'short', year: 'numeric'
+          })
+        : '—';
+      const endDateStr = invoice.endDate
+        ? new Date(invoice.endDate).toLocaleDateString('en-IN', {
+            day: '2-digit', month: 'short', year: 'numeric'
+          })
+        : '—';
+      const billingPeriodStr = (!invoice.startDate && !invoice.endDate) ? '—' : `${startDateStr} - ${endDateStr}`;
 
       // Colors
       const primaryColor = '#1e3a8a';   // Deep navy blue
@@ -209,7 +214,7 @@ const generateSellerInvoicePDF = async ({
       const metaLabels = [
         { label: 'NUMBER OF INVOICE', val: invoiceNumStr.startsWith('#') || invoiceNumStr.startsWith('INV') ? invoiceNumStr : `#${invoiceNumStr}` },
         { label: 'S.NO / ORDER', val: orderRefStr },
-        { label: 'BILLING PERIOD', val: `${startDateStr} - ${endDateStr}` },
+        { label: 'BILLING PERIOD', val: billingPeriodStr },
         { label: 'SETTLEMENT STATUS', val: (invoice.status || 'Pending').toUpperCase() }
       ];
 

@@ -60,11 +60,13 @@ const sellerInvoiceSchema = new mongoose.Schema({
   },
   startDate: {
     type: Date,
-    required: true
+    required: false,
+    default: null
   },
   endDate: {
     type: Date,
-    required: true
+    required: false,
+    default: null
   },
   totalAmount: {
     type: Number,
