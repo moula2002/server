@@ -894,9 +894,11 @@ router.post('/generate-batch', protect, (req, res, next) => {
     const batchOrderIds = new Set();
     for (let i = 0; i < invoicesMetadata.length; i++) {
       const item = invoicesMetadata[i];
-      const reqOrderId = item.orderId || item.orderNumber;
-      if (!reqOrderId) {
-        return res.status(400).json({ message: `Entry #${i + 1} has no Order ID specified.` });
+      const reqOrderId = item.orderId || item.orderNumber || null;
+      const manualSerial = (item.serialNumber ?? item.sNo ?? item.sno ?? '').toString().trim();
+
+      if (!reqOrderId && !manualSerial) {
+        return res.status(400).json({ message: `Entry #${i + 1}: Please enter S.No.` });
       }
 
       const start = new Date(item.startDate);
@@ -908,41 +910,45 @@ router.post('/generate-batch', protect, (req, res, next) => {
         return res.status(400).json({ message: `Entry #${i + 1} Start Date cannot be after End Date.` });
       }
 
-      const isObjectId = mongoose.Types.ObjectId.isValid(reqOrderId);
-      if (req.user?.role === 'seller' && !isObjectId) {
-        return res.status(400).json({ message: `Entry #${i + 1} must use a valid Order ID.` });
-      }
-      const parsedOrderNum = parseInt(reqOrderId, 10);
-      const orderQuery = {
-        $or: [
-          ...(isObjectId ? [{ _id: reqOrderId }] : []),
-          ...(Number.isInteger(parsedOrderNum) ? [{ orderNumber: parsedOrderNum }] : []),
-          { orderId: reqOrderId },
-          { orderRef: reqOrderId }
-        ]
-      };
+      if (reqOrderId) {
+        const isObjectId = mongoose.Types.ObjectId.isValid(reqOrderId);
+        if (req.user?.role === 'seller' && !isObjectId) {
+          return res.status(400).json({ message: `Entry #${i + 1} must use a valid Order ID.` });
+        }
+        const parsedOrderNum = parseInt(reqOrderId, 10);
+        const orderQuery = {
+          $or: [
+            ...(isObjectId ? [{ _id: reqOrderId }] : []),
+            ...(Number.isInteger(parsedOrderNum) ? [{ orderNumber: parsedOrderNum }] : []),
+            { orderId: reqOrderId },
+            { orderRef: reqOrderId }
+          ]
+        };
 
-      const targetOrderQuery = req.user?.role === 'seller'
-        ? OrderModel.findById(reqOrderId)
-        : OrderModel.findOne(orderQuery);
-      const targetOrder = await targetOrderQuery
-        .populate('userId', 'name email phone role businessName')
-        .populate('items.productId');
-      if (!targetOrder) {
-        return res.status(404).json({ message: `Order for entry #${i + 1} was not found.` });
-      }
+        const targetOrderQuery = req.user?.role === 'seller'
+          ? OrderModel.findById(reqOrderId)
+          : OrderModel.findOne(orderQuery);
+        const targetOrder = await targetOrderQuery
+          .populate('userId', 'name email phone role businessName')
+          .populate('items.productId');
+        if (!targetOrder) {
+          return res.status(404).json({ message: `Order for entry #${i + 1} was not found.` });
+        }
 
-      // Check seller ownership
-      const sellerItems = getSellerOrderItems(targetOrder, sellerId);
+        // Check seller ownership
+        const sellerItems = getSellerOrderItems(targetOrder, sellerId);
 
-      if (sellerItems.length === 0) {
-        return res.status(403).json({ message: `Order #${reqOrderId} does not belong to this seller.` });
-      }
+        if (sellerItems.length === 0) {
+          return res.status(403).json({ message: `Order #${reqOrderId} does not belong to this seller.` });
+        }
 
-      if (batchOrderIds.has(targetOrder._id.toString())) {
-        return res.status(400).json({ message: `Order #${getOrderDisplayId(targetOrder)} is selected more than once.` });
+        if (batchOrderIds.has(targetOrder._id.toString())) {
+          return res.status(400).json({ message: `Order #${getOrderDisplayId(targetOrder)} is selected more than once.` });
+        }
+        batchOrderIds.add(targetOrder._id.toString());
+      } else if (!item.invoiceNumber || !item.invoiceNumber.toString().trim()) {
+        return res.status(400).json({ message: `Entry #${i + 1}: Please enter Number of Invoice.` });
       }
-      batchOrderIds.add(targetOrder._id.toString());
 
       let assignedInvNum = '';
       let assignedSeq = 0;
@@ -967,52 +973,37 @@ router.post('/generate-batch', protect, (req, res, next) => {
       batchNumbers.add(assignedInvNum.toUpperCase());
       item._computedInvoiceNumber = assignedInvNum;
       item._computedSequenceNumber = assignedSeq;
+      item._manualSerial = manualSerial || null;
 
       const itemFiles = filesByInvoiceIndex[i] || [];
       if (itemFiles.length > 5) {
-        return res.status(400).json({ message: `Entry #${i + 1} exceeds the maximum of 5 images.` });
+        return res.status(400).json({ message: `Entry #${i + 1} exceeds the maximum of 5 files.` });
       }
     }
 
     const selectedOrderIds = Array.from(batchOrderIds);
-    const existingDuplicates = await InvoiceModel.find({
-      sellerId,
-      $or: [
-        { orderId: { $in: selectedOrderIds } },
-        { orders: { $in: selectedOrderIds } }
-      ]
-    }).select('invoiceNumber orderNumber orderRef');
+    if (selectedOrderIds.length > 0) {
+      const existingDuplicates = await InvoiceModel.find({
+        sellerId,
+        $or: [
+          { orderId: { $in: selectedOrderIds } },
+          { orders: { $in: selectedOrderIds } }
+        ]
+      }).select('invoiceNumber orderNumber orderRef');
 
-    if (existingDuplicates && existingDuplicates.length > 0) {
-      const dupList = existingDuplicates.map(d => `Invoice #${d.invoiceNumber}`).join(', ');
-      return res.status(400).json({ 
-        message: `An invoice has already been generated for order(s) (${dupList}). Duplicate invoices are not allowed.` 
-      });
+      if (existingDuplicates && existingDuplicates.length > 0) {
+        const dupList = existingDuplicates.map(d => `Invoice #${d.invoiceNumber}`).join(', ');
+        return res.status(400).json({ 
+          message: `An invoice has already been generated for order(s) (${dupList}). Duplicate invoices are not allowed.` 
+        });
+      }
     }
 
     const createdInvoices = [];
 
     for (let i = 0; i < invoicesMetadata.length; i++) {
       const item = invoicesMetadata[i];
-      const reqOrderId = item.orderId || item.orderNumber;
-      const isObjectId = mongoose.Types.ObjectId.isValid(reqOrderId);
-      const parsedOrderNum = parseInt(reqOrderId, 10);
-      const orderQuery = {
-        $or: [
-          ...(isObjectId ? [{ _id: reqOrderId }] : []),
-          ...(Number.isInteger(parsedOrderNum) ? [{ orderNumber: parsedOrderNum }] : []),
-          { orderId: reqOrderId },
-          { orderRef: reqOrderId }
-        ]
-      };
-
-      const targetOrderQuery = req.user?.role === 'seller'
-        ? OrderModel.findById(reqOrderId)
-        : OrderModel.findOne(orderQuery);
-      const targetOrder = await targetOrderQuery
-        .populate('userId', 'name email phone role businessName')
-        .populate('items.productId');
-      const sellerItems = getSellerOrderItems(targetOrder, sellerId);
+      const reqOrderId = item.orderId || item.orderNumber || null;
 
       const trimmedInvNum = item._computedInvoiceNumber;
       const numSeq = item._computedSequenceNumber;
@@ -1025,15 +1016,55 @@ router.post('/generate-batch', protect, (req, res, next) => {
 
       let finalTotalAmount = 0;
       let finalTotalCommission = 0;
-      sellerItems.forEach(it => {
-        if (it.returnStatus !== 'Returned to Seller') {
-          const qty = Number(it.quantity) || 1;
-          const itemCommission = Number(it.totalCommission) || ((Number(it.unitCommission) || 0) * qty) || 0;
-          const itemSellerPrice = (Number(it.sellerUnitPrice) || Number(it.normalPrice) || Number(it.price) || 0) * qty;
-          finalTotalAmount += itemSellerPrice;
-          finalTotalCommission += itemCommission;
+      let orderIdsForInvoice = [];
+      let singleOrderId = null;
+      let singleOrderNumber = null;
+      let singleOrderRef = null;
+
+      if (reqOrderId) {
+        const isObjectId = mongoose.Types.ObjectId.isValid(reqOrderId);
+        const parsedOrderNum = parseInt(reqOrderId, 10);
+        const orderQuery = {
+          $or: [
+            ...(isObjectId ? [{ _id: reqOrderId }] : []),
+            ...(Number.isInteger(parsedOrderNum) ? [{ orderNumber: parsedOrderNum }] : []),
+            { orderId: reqOrderId },
+            { orderRef: reqOrderId }
+          ]
+        };
+
+        const targetOrderQuery = req.user?.role === 'seller'
+          ? OrderModel.findById(reqOrderId)
+          : OrderModel.findOne(orderQuery);
+        const targetOrder = await targetOrderQuery
+          .populate('userId', 'name email phone role businessName')
+          .populate('items.productId');
+        const sellerItems = getSellerOrderItems(targetOrder, sellerId);
+
+        sellerItems.forEach(it => {
+          if (it.returnStatus !== 'Returned to Seller') {
+            const qty = Number(it.quantity) || 1;
+            const itemCommission = Number(it.totalCommission) || ((Number(it.unitCommission) || 0) * qty) || 0;
+            const itemSellerPrice = (Number(it.sellerUnitPrice) || Number(it.normalPrice) || Number(it.price) || 0) * qty;
+            finalTotalAmount += itemSellerPrice;
+            finalTotalCommission += itemCommission;
+          }
+        });
+        orderIdsForInvoice = [targetOrder._id];
+        singleOrderId = targetOrder._id;
+        singleOrderNumber = targetOrder.orderNumber || null;
+        singleOrderRef = targetOrder.orderRef || null;
+      } else {
+        const rangeResult = await calculateSellerOrdersForRange({ OrderModel, InvoiceModel, sellerId, seller, start, end });
+        orderIdsForInvoice = rangeResult.orderIds;
+        finalTotalAmount = rangeResult.totalAmount;
+        finalTotalCommission = rangeResult.totalCommission;
+        if (rangeResult.validOrders.length === 1) {
+          singleOrderId = rangeResult.validOrders[0]._id;
+          singleOrderNumber = rangeResult.validOrders[0].orderNumber || null;
+          singleOrderRef = rangeResult.validOrders[0].orderRef || null;
         }
-      });
+      }
 
       const roundedTotalAmount = round2(finalTotalAmount);
       const roundedTotalCommission = round2(finalTotalCommission);
@@ -1043,17 +1074,18 @@ router.post('/generate-batch', protect, (req, res, next) => {
         sellerId: sellerId,
         sellerName: seller.businessName || seller.storeName || seller.name,
         invoiceNumber: trimmedInvNum,
+        serialNumber: item._manualSerial || null,
         invoiceSequenceNumber: numSeq,
         startDate: start,
         endDate: end,
         totalAmount: roundedTotalAmount,
         totalCommission: roundedTotalCommission,
         netAmount: roundedNetAmount,
-        orderCount: 1,
-        orders: [targetOrder._id],
-        orderId: targetOrder._id,
-        orderNumber: targetOrder.orderNumber || null,
-        orderRef: targetOrder.orderRef || null,
+        orderCount: orderIdsForInvoice.length,
+        orders: orderIdsForInvoice,
+        orderId: singleOrderId,
+        orderNumber: singleOrderNumber,
+        orderRef: singleOrderRef,
         status: 'Pending',
         hasInvoiceImage: itemFiles.length > 0,
         imageIds: [],
