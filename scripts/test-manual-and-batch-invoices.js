@@ -1,12 +1,29 @@
 const path = require('path');
 const fs = require('fs');
+const zlib = require('zlib');
 require('dotenv').config({ path: path.join(__dirname, '../.env') });
+
+function extractPdfText(buf) {
+  const raw = buf.toString('latin1');
+  const parts = [raw];
+  const regex = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
+  let m;
+  while ((m = regex.exec(raw)) !== null) {
+    try {
+      const inflated = zlib.inflateSync(Buffer.from(m[1], 'latin1')).toString('latin1');
+      const decodedHex = inflated.replace(/<([0-9a-fA-F]+)>/g, (_, hex) => Buffer.from(hex, 'hex').toString('utf8'));
+      parts.push(decodedHex.replace(/\]\s*TJ|\)\s*Tj/g, '').replace(/\[|<|>|\s+-?\d+\s+/g, ''));
+    } catch {}
+  }
+  return parts.join('\n');
+}
 const mongoose = require('mongoose');
 const express = require('express');
 const jwt = require('jsonwebtoken');
 const SellerInvoice = require('../models/SellerInvoice');
 const Admin = require('../models/Admin');
 const sellerInvoicesRouter = require('../routes/sellerInvoices');
+const { generateSellerInvoicePDF } = require('../utils/pdfInvoice');
 
 let passed = 0;
 let failed = 0;
@@ -204,6 +221,45 @@ async function run() {
       assert(
         res2.status === 201 && inv2 && Boolean(inv2.startDate) && Boolean(inv2.endDate),
         'T7: Existing batch-generated invoice with orderId & dates continues to succeed (201)'
+      );
+    }
+
+    // T8: PDF generation for Manual/Bulk invoice omits Order Breakdown & Commission Details
+    {
+      const manualPdfBuf = await generateSellerInvoicePDF({
+        invoice: { invoiceNumber: '2', serialNumber: '2', isManual: true, status: 'Pending', startDate: null, endDate: null },
+        seller,
+        orders: [],
+        images: [
+          { data: pngBytes, mimeType: 'image/png', filename: 'bulk1.png' },
+          { data: pngBytes, mimeType: 'image/png', filename: 'bulk2.png' }
+        ]
+      });
+      const pdfStr = extractPdfText(manualPdfBuf);
+      assert(
+        manualPdfBuf.length > 500 &&
+        !pdfStr.includes('Order Breakdown') &&
+        !pdfStr.includes('Commission Details') &&
+        !pdfStr.includes('Net Payout to Seller') &&
+        !pdfStr.includes('Bulk Delivery'),
+        'T8: Manual/Bulk Invoice PDF hides Order Breakdown, Commission Details, and Net Payout'
+      );
+    }
+
+    // T9: PDF generation for Normal invoice preserves Order Breakdown & Commission Details
+    if (order) {
+      const normalPdfBuf = await generateSellerInvoicePDF({
+        invoice: { invoiceNumber: 'INV-00099', orderNumber: order.orderNumber, isManual: false, totalAmount: 1000, netAmount: 1000, status: 'Pending', startDate: new Date('2026-11-01'), endDate: new Date('2026-12-08') },
+        seller,
+        orders: [order],
+        images: [{ data: pngBytes, mimeType: 'image/png', filename: 'inv.png' }]
+      });
+      const pdfStr = extractPdfText(normalPdfBuf);
+      assert(
+        normalPdfBuf.length > 500 &&
+        pdfStr.includes('Order Breakdown & Commission Details') &&
+        pdfStr.includes('Net Payout to Seller'),
+        'T9: Normal generated invoice PDF retains Order Breakdown & Commission Details'
       );
     }
   } finally {

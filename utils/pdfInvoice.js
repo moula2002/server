@@ -123,9 +123,46 @@ const generateSellerInvoicePDF = async ({
       const invoiceNumStr = invoice.invoiceNumber
         ? String(invoice.invoiceNumber).trim()
         : (invoice.invoiceSequenceNumber ? `INV-${String(invoice.invoiceSequenceNumber).padStart(5, '0')}` : (invoice._id ? invoice._id.toString().substring(0, 8).toUpperCase() : 'INV-00001'));
-      const orderRefStr = invoice.orderNumber
-        ? `#${String(invoice.orderNumber).padStart(5, '0')}`
-        : (invoice.orderRef ? `#${invoice.orderRef}` : '—');
+      const formatOrderLabel = (o) => {
+        if (!o || typeof o !== 'object') return '';
+        if (o.orderNumber) return `#${String(o.orderNumber).padStart(5, '0')}`;
+        if (o.orderRef) return String(o.orderRef).startsWith('#') ? String(o.orderRef) : `#${o.orderRef}`;
+        if (o.orderId) return String(o.orderId).startsWith('#') ? String(o.orderId) : `#${o.orderId}`;
+        if (o._id) return `#${String(o._id).slice(-6).toUpperCase()}`;
+        return '';
+      };
+
+      const linkedOrders = Array.isArray(orders) && orders.length > 0
+        ? orders
+        : (Array.isArray(invoice.orders) && invoice.orders.length > 0 ? invoice.orders : []);
+
+      const isManualBulkInvoice = Boolean(
+        invoice.isManual ||
+        invoice.serialNumber ||
+        ((!orders || orders.length === 0) && !invoice.orderId && (!invoice.orders || invoice.orders.length === 0) && Number(invoice.orderCount || 0) === 0)
+      );
+
+      let orderRefStr = '';
+      if (isManualBulkInvoice) {
+        orderRefStr = invoice.serialNumber ? String(invoice.serialNumber) : '—';
+      } else if (invoice.orderNumber) {
+        orderRefStr = `#${String(invoice.orderNumber).padStart(5, '0')}`;
+      } else if (invoice.orderRef) {
+        orderRefStr = String(invoice.orderRef).startsWith('#') ? String(invoice.orderRef) : `#${invoice.orderRef}`;
+      } else if (invoice.orderId && typeof invoice.orderId === 'object') {
+        orderRefStr = formatOrderLabel(invoice.orderId);
+      } else if (linkedOrders.length === 1) {
+        orderRefStr = formatOrderLabel(linkedOrders[0]);
+      } else if (linkedOrders.length > 1) {
+        const first = formatOrderLabel(linkedOrders[0]);
+        orderRefStr = first ? `${first} (+${linkedOrders.length - 1})` : `${linkedOrders.length} Orders`;
+      }
+
+      if (!orderRefStr) {
+        orderRefStr = invoice.invoiceSequenceNumber
+          ? `#${String(invoice.invoiceSequenceNumber).padStart(5, '0')}`
+          : (invoiceNumStr.startsWith('#') || invoiceNumStr.startsWith('INV') ? invoiceNumStr : `#${invoiceNumStr}`);
+      }
       const generatedDateStr = new Date(invoice.createdAt || Date.now()).toLocaleDateString('en-IN', {
         day: '2-digit', month: 'short', year: 'numeric'
       });
@@ -213,7 +250,7 @@ const generateSellerInvoicePDF = async ({
       const cellWidth = CONTENT_WIDTH / 4;
       const metaLabels = [
         { label: 'NUMBER OF INVOICE', val: invoiceNumStr.startsWith('#') || invoiceNumStr.startsWith('INV') ? invoiceNumStr : `#${invoiceNumStr}` },
-        { label: 'S.NO / ORDER', val: orderRefStr },
+        { label: isManualBulkInvoice ? 'S.NO' : 'S.NO / ORDER', val: orderRefStr },
         { label: 'BILLING PERIOD', val: billingPeriodStr },
         { label: 'SETTLEMENT STATUS', val: (invoice.status || 'Pending').toUpperCase() }
       ];
@@ -226,149 +263,154 @@ const generateSellerInvoicePDF = async ({
         ).text(item.val, xPos, metaBoxY + 16, { lineBreak: false });
       });
 
-      // 4. Order Breakdown Table
-      const tableStartY = 163;
-      doc.y = tableStartY;
-      doc.font('Helvetica-Bold').fontSize(9.5).fillColor(secondaryColor).text('Order Breakdown & Commission Details', PAGE_LEFT, tableStartY, { lineBreak: false });
+      let imageSectionTop = metaBoxY + metaBoxHeight + 14;
 
-      let serialNo = 1;
-      const tableRows = [];
+      if (!isManualBulkInvoice) {
+        // 4. Order Breakdown Table
+        const tableStartY = 163;
+        doc.y = tableStartY;
+        doc.font('Helvetica-Bold').fontSize(9.5).fillColor(secondaryColor).text('Order Breakdown & Commission Details', PAGE_LEFT, tableStartY, { lineBreak: false });
 
-      orders.forEach(order => {
-        const orderIdShort = order.orderNumber
-          ? String(order.orderNumber).padStart(5, '0')
-          : (order.orderId || order.orderRef || (order._id ? order._id.toString().slice(-6).toUpperCase() : 'ORD'));
-        const orderDateStr = new Date(order.createdAt || Date.now()).toLocaleDateString('en-IN', { day: '2-digit', month: '2-digit', year: 'numeric' });
-        const customerName = order.userId?.name || 'Customer';
+        let serialNo = 1;
+        const tableRows = [];
 
-        const sellerItems = (order.items || []).filter(item => {
-          const mSellerId = item.seller && item.seller.sellerId && item.seller.sellerId.toString() === sellerIdStr;
-          const mProductRef = item.productId && item.productId.sellerId && item.productId.sellerId.toString() === sellerIdStr;
-          const mName = item.sellerName && seller?.name && item.sellerName.toLowerCase() === seller.name.toLowerCase();
-          const mStore = item.sellerName && seller?.storeName && item.sellerName.toLowerCase() === seller.storeName.toLowerCase();
-          const mBusiness = item.sellerName && seller?.businessName && item.sellerName.toLowerCase() === seller.businessName.toLowerCase();
-          return mSellerId || mProductRef || mName || mStore || mBusiness;
+        orders.forEach(order => {
+          const orderIdShort = order.orderNumber
+            ? String(order.orderNumber).padStart(5, '0')
+            : (order.orderId || order.orderRef || (order._id ? order._id.toString().slice(-6).toUpperCase() : 'ORD'));
+          const orderDateStr = new Date(order.createdAt || Date.now()).toLocaleDateString('en-IN', { day: '2-digit', month: '2-digit', year: 'numeric' });
+          const customerName = order.userId?.name || 'Customer';
+
+          const sellerItems = (order.items || []).filter(item => {
+            const mSellerId = item.seller && item.seller.sellerId && item.seller.sellerId.toString() === sellerIdStr;
+            const mProductRef = item.productId && item.productId.sellerId && item.productId.sellerId.toString() === sellerIdStr;
+            const mName = item.sellerName && seller?.name && item.sellerName.toLowerCase() === seller.name.toLowerCase();
+            const mStore = item.sellerName && seller?.storeName && item.sellerName.toLowerCase() === seller.storeName.toLowerCase();
+            const mBusiness = item.sellerName && seller?.businessName && item.sellerName.toLowerCase() === seller.businessName.toLowerCase();
+            return mSellerId || mProductRef || mName || mStore || mBusiness;
+          });
+
+          const activeItems = sellerItems.length > 0 ? sellerItems : (order.items || []);
+          
+          let orderTotalSellerAmount = 0;
+          let orderTotalCommission = 0;
+          const productSummaries = [];
+
+          activeItems.forEach(item => {
+            if (item.returnStatus !== 'Returned to Seller') {
+              const qty = Number(item.quantity) || 1;
+              const itemCommission = Number(item.totalCommission) || ((Number(item.unitCommission) || 0) * qty) || 0;
+              const itemSellerPrice = (Number(item.sellerUnitPrice) || Number(item.normalPrice) || Number(item.price) || 0) * qty;
+              
+              orderTotalSellerAmount += itemSellerPrice;
+              orderTotalCommission += itemCommission;
+              productSummaries.push(`${item.name || 'Item'} (x${qty})`);
+            }
+          });
+
+          const netPayout = orderTotalSellerAmount;
+          const productDesc = productSummaries.slice(0, 2).join(', ') + (productSummaries.length > 2 ? ` +${productSummaries.length - 2}` : '');
+
+          tableRows.push([
+            String(serialNo++),
+            `#${orderIdShort}`,
+            orderDateStr,
+            customerName.length > 18 ? customerName.substring(0, 17) + '…' : customerName,
+            productDesc.length > 38 ? productDesc.substring(0, 36) + '…' : (productDesc || 'Order Items'),
+            `Rs. ${orderTotalSellerAmount.toFixed(2)}`,
+            `Rs. ${netPayout.toFixed(2)}`
+          ]);
         });
 
-        const activeItems = sellerItems.length > 0 ? sellerItems : (order.items || []);
-        
-        let orderTotalSellerAmount = 0;
-        let orderTotalCommission = 0;
-        const productSummaries = [];
+        if (tableRows.length === 0) {
+          tableRows.push(['1', `#${invoiceNumStr}`, startDateStr, 'Bulk Delivery', 'Delivered Batch Items', `Rs. ${Number(invoice.totalAmount || 0).toFixed(2)}`, `Rs. ${Number(invoice.netAmount || invoice.totalAmount || 0).toFixed(2)}`]);
+        }
 
-        activeItems.forEach(item => {
-          if (item.returnStatus !== 'Returned to Seller') {
-            const qty = Number(item.quantity) || 1;
-            const itemCommission = Number(item.totalCommission) || ((Number(item.unitCommission) || 0) * qty) || 0;
-            const itemSellerPrice = (Number(item.sellerUnitPrice) || Number(item.normalPrice) || Number(item.price) || 0) * qty;
-            
-            orderTotalSellerAmount += itemSellerPrice;
-            orderTotalCommission += itemCommission;
-            productSummaries.push(`${item.name || 'Item'} (x${qty})`);
-          }
+        // Bound rows to 5 so summary and image fit perfectly on page 1
+        const maxDisplayRows = 5;
+        let displayRows = tableRows;
+        let extraOrdersCount = 0;
+        if (tableRows.length > maxDisplayRows) {
+          displayRows = tableRows.slice(0, maxDisplayRows);
+          extraOrdersCount = tableRows.length - maxDisplayRows;
+        }
+
+        const tableData = {
+          headers: [
+            "S.No",
+            "Order ID",
+            "Date",
+            "Customer",
+            "Product Details",
+            "Order Amount",
+            "Net Payout"
+          ],
+          rows: displayRows
+        };
+
+        doc.y = tableStartY + 14;
+        await doc.table(tableData, {
+          width: CONTENT_WIDTH,
+          x: PAGE_LEFT,
+          divider: {
+            header: { disabled: false, width: 0.8, opacity: 0.8 },
+            horizontal: { disabled: false, width: 0.4, opacity: 0.3 }
+          },
+          padding: [3, 4],
+          prepareHeader: () => doc.font("Helvetica-Bold").fontSize(7).fillColor(secondaryColor),
+          prepareRow: () => doc.font("Helvetica").fontSize(7).fillColor('#334155'),
+          columnsSize: [30, 60, 55, 95, 177, 65, 65]
         });
 
-        const netPayout = orderTotalSellerAmount;
-        const productDesc = productSummaries.slice(0, 2).join(', ') + (productSummaries.length > 2 ? ` +${productSummaries.length - 2}` : '');
+        if (extraOrdersCount > 0) {
+          doc.font('Helvetica-Oblique').fontSize(6.5).fillColor(mutedColor).text(
+            `+ ${extraOrdersCount} more order(s) included in total billing summary.`,
+            PAGE_LEFT,
+            doc.y + 2,
+            { lineBreak: false }
+          );
+          doc.y += 10;
+        }
 
-        tableRows.push([
-          String(serialNo++),
-          `#${orderIdShort}`,
-          orderDateStr,
-          customerName.length > 18 ? customerName.substring(0, 17) + '…' : customerName,
-          productDesc.length > 38 ? productDesc.substring(0, 36) + '…' : (productDesc || 'Order Items'),
-          `Rs. ${orderTotalSellerAmount.toFixed(2)}`,
-          `Rs. ${netPayout.toFixed(2)}`
-        ]);
-      });
+        // 5. Payment Summary & Terms (Side-by-Side)
+        const summaryY = Math.max(doc.y + 8, 255);
+        const summaryCardHeight = 56;
 
-      if (tableRows.length === 0) {
-        tableRows.push(['1', `#${invoiceNumStr}`, startDateStr, 'Bulk Delivery', 'Delivered Batch Items', `Rs. ${Number(invoice.totalAmount || 0).toFixed(2)}`, `Rs. ${Number(invoice.netAmount || invoice.totalAmount || 0).toFixed(2)}`]);
-      }
-
-      // Bound rows to 5 so summary and image fit perfectly on page 1
-      const maxDisplayRows = 5;
-      let displayRows = tableRows;
-      let extraOrdersCount = 0;
-      if (tableRows.length > maxDisplayRows) {
-        displayRows = tableRows.slice(0, maxDisplayRows);
-        extraOrdersCount = tableRows.length - maxDisplayRows;
-      }
-
-      const tableData = {
-        headers: [
-          "S.No",
-          "Order ID",
-          "Date",
-          "Customer",
-          "Product Details",
-          "Order Amount",
-          "Net Payout"
-        ],
-        rows: displayRows
-      };
-
-      doc.y = tableStartY + 14;
-      await doc.table(tableData, {
-        width: CONTENT_WIDTH,
-        x: PAGE_LEFT,
-        divider: {
-          header: { disabled: false, width: 0.8, opacity: 0.8 },
-          horizontal: { disabled: false, width: 0.4, opacity: 0.3 }
-        },
-        padding: [3, 4],
-        prepareHeader: () => doc.font("Helvetica-Bold").fontSize(7).fillColor(secondaryColor),
-        prepareRow: () => doc.font("Helvetica").fontSize(7).fillColor('#334155'),
-        columnsSize: [30, 60, 55, 95, 177, 65, 65]
-      });
-
-      if (extraOrdersCount > 0) {
-        doc.font('Helvetica-Oblique').fontSize(6.5).fillColor(mutedColor).text(
-          `+ ${extraOrdersCount} more order(s) included in total billing summary.`,
-          PAGE_LEFT,
-          doc.y + 2,
-          { lineBreak: false }
+        const termsWidth = 270;
+        doc.roundedRect(PAGE_LEFT, summaryY, termsWidth, summaryCardHeight, 4).fillAndStroke(lightBg, borderColor);
+        doc.font('Helvetica-Bold').fontSize(7.5).fillColor(secondaryColor).text('Terms & Conditions:', PAGE_LEFT + 8, summaryY + 6, { lineBreak: false });
+        doc.font('Helvetica').fontSize(6.5).fillColor(mutedColor).text(
+          '1. Reflects verified deliveries and agreed wholesale seller payout.\n' +
+          '2. Payments cleared sequentially per platform settlement schedule.\n' +
+          '3. For tax & invoice discrepancies, email support@snbtradingco.in.',
+          PAGE_LEFT + 8,
+          summaryY + 17,
+          { width: termsWidth - 16, lineGap: 1.5, lineBreak: false }
         );
-        doc.y += 10;
+
+        const sumWidth = 265;
+        const sumX = PAGE_RIGHT - sumWidth;
+        doc.roundedRect(sumX, summaryY, sumWidth, summaryCardHeight, 4).fillAndStroke(lightBg, borderColor);
+
+        const totAmount = Number(invoice.totalAmount || 0);
+        const totNet = Number(invoice.netAmount || totAmount);
+
+        doc.font('Helvetica').fontSize(7.5).fillColor(mutedColor).text('Total Order Amount:', sumX + 8, summaryY + 8, { lineBreak: false });
+        doc.font('Helvetica-Bold').fontSize(8).fillColor(secondaryColor).text(`Rs. ${totAmount.toFixed(2)}`, sumX + 130, summaryY + 8, { align: 'right', width: sumWidth - 140, lineBreak: false });
+
+        doc.strokeColor(borderColor).lineWidth(0.6).moveTo(sumX + 8, summaryY + 24).lineTo(sumX + sumWidth - 8, summaryY + 24).stroke();
+
+        doc.font('Helvetica-Bold').fontSize(8.5).fillColor(successColor).text('Net Payout to Seller:', sumX + 8, summaryY + 33, { lineBreak: false });
+        doc.font('Helvetica-Bold').fontSize(9.5).fillColor(successColor).text(`Rs. ${totNet.toFixed(2)}`, sumX + 110, summaryY + 32, { align: 'right', width: sumWidth - 120, lineBreak: false });
+
+        imageSectionTop = summaryY + summaryCardHeight + 8;
       }
-
-      // 5. Payment Summary & Terms (Side-by-Side)
-      const summaryY = Math.max(doc.y + 8, 255);
-      const summaryCardHeight = 56;
-
-      const termsWidth = 270;
-      doc.roundedRect(PAGE_LEFT, summaryY, termsWidth, summaryCardHeight, 4).fillAndStroke(lightBg, borderColor);
-      doc.font('Helvetica-Bold').fontSize(7.5).fillColor(secondaryColor).text('Terms & Conditions:', PAGE_LEFT + 8, summaryY + 6, { lineBreak: false });
-      doc.font('Helvetica').fontSize(6.5).fillColor(mutedColor).text(
-        '1. Reflects verified deliveries and agreed wholesale seller payout.\n' +
-        '2. Payments cleared sequentially per platform settlement schedule.\n' +
-        '3. For tax & invoice discrepancies, email support@snbtradingco.in.',
-        PAGE_LEFT + 8,
-        summaryY + 17,
-        { width: termsWidth - 16, lineGap: 1.5, lineBreak: false }
-      );
-
-      const sumWidth = 265;
-      const sumX = PAGE_RIGHT - sumWidth;
-      doc.roundedRect(sumX, summaryY, sumWidth, summaryCardHeight, 4).fillAndStroke(lightBg, borderColor);
-
-      const totAmount = Number(invoice.totalAmount || 0);
-      const totNet = Number(invoice.netAmount || totAmount);
-
-      doc.font('Helvetica').fontSize(7.5).fillColor(mutedColor).text('Total Order Amount:', sumX + 8, summaryY + 8, { lineBreak: false });
-      doc.font('Helvetica-Bold').fontSize(8).fillColor(secondaryColor).text(`Rs. ${totAmount.toFixed(2)}`, sumX + 130, summaryY + 8, { align: 'right', width: sumWidth - 140, lineBreak: false });
-
-      doc.strokeColor(borderColor).lineWidth(0.6).moveTo(sumX + 8, summaryY + 24).lineTo(sumX + sumWidth - 8, summaryY + 24).stroke();
-
-      doc.font('Helvetica-Bold').fontSize(8.5).fillColor(successColor).text('Net Payout to Seller:', sumX + 8, summaryY + 33, { lineBreak: false });
-      doc.font('Helvetica-Bold').fontSize(9.5).fillColor(successColor).text(`Rs. ${totNet.toFixed(2)}`, sumX + 110, summaryY + 32, { align: 'right', width: sumWidth - 120, lineBreak: false });
 
       // 6. Page 1 Image Section (Only rendered if images exist)
       let page1FooterLineY = FOOTER_LINE_Y;
       let page1FooterTextY = FOOTER_TEXT_Y;
 
       if (processedImages && processedImages.length > 0) {
-        const imageSectionTop = summaryY + summaryCardHeight + 8;
         const availableImageAreaHeight = FOOTER_LINE_Y - imageSectionTop - 24;
 
         const page1Label = processedImages.length > 1
@@ -402,8 +444,8 @@ const generateSellerInvoicePDF = async ({
           );
         }
       } else {
-        // When no images exist, pull the footer upward smoothly below the summary section
-        page1FooterLineY = summaryY + summaryCardHeight + 20;
+        // When no images exist, pull the footer upward smoothly below the content
+        page1FooterLineY = imageSectionTop + 12;
         page1FooterTextY = page1FooterLineY + 6;
       }
 

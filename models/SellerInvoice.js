@@ -21,6 +21,10 @@ const sellerInvoiceSchema = new mongoose.Schema({
     trim: true,
     default: null
   },
+  isManual: {
+    type: Boolean,
+    default: false
+  },
   invoiceSequenceNumber: {
     type: Number,
     required: false,
