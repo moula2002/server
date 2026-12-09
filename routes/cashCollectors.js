@@ -562,6 +562,7 @@ const recordCollection = (method) => async (req, res) => {
       const fields = { codCollectionStatus: 'Pending', paymentStatus: 'Pending' };
       if (notes !== undefined) fields.codRemarks = notes.trim();
       let message = 'Collection marked as pending';
+      let historyStatus = 'Pending';
 
       if (method === 'cash') {
         // Credit the outstanding balance once, in the same transaction as the order update.
@@ -584,20 +585,23 @@ const recordCollection = (method) => async (req, res) => {
           paidAt: now
         });
         message = 'Cash collection confirmed';
+        historyStatus = 'Completed';
       } else if (method === 'online') {
         if (collectedAmount > 0) {
           return { status: 409, message: 'This order has cash already recorded. Collect the full remaining balance in cash or contact accounting.' };
         }
         Object.assign(fields, {
           paymentMethod: 'Online',
+          paymentStatus: isAssignedCollector ? 'Completed' : 'Pending',
           onlineTransactionId: transactionId.trim(),
-          onlinePaymentStatus: 'Pending',
-          onlineVerifiedAt: null,
+          onlinePaymentStatus: isAssignedCollector ? 'Verified' : 'Pending',
+          onlineVerifiedAt: isAssignedCollector ? now : null,
           onlineVerifiedBy: null,
           onlineRemarks: notes?.trim() || '',
-          paidAt: null
+          paidAt: isAssignedCollector ? now : null
         });
-        message = 'Online payment recorded and awaiting verification';
+        message = isAssignedCollector ? 'Online payment completed' : 'Online payment recorded and awaiting verification';
+        historyStatus = isAssignedCollector ? 'Online Completed' : 'Online Pending Verification';
       }
 
       const updatedOrder = await OrderModel.findByIdAndUpdate(order._id, {
@@ -608,7 +612,7 @@ const recordCollection = (method) => async (req, res) => {
             collectorId: actor.id,
             collectorName: actor.name,
             collectorRole: actor.role,
-            status: method === 'cash' ? 'Completed' : method === 'online' ? 'Online Pending Verification' : 'Pending',
+            status: historyStatus,
             notes: notes?.trim() || '',
             collectedAt: now
           }
