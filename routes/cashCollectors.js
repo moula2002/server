@@ -541,6 +541,9 @@ const recordCollection = (method) => async (req, res) => {
       if (!isCollectionAdmin(req) && !isAssignedCollector && !isAssignedDriver) {
         return { status: 403, message: 'You are not assigned to collect payment for this order' };
       }
+      if (method === 'online' && !isAssignedCollector && !isAssignedDriver) {
+        return { status: 403, message: 'Only the assigned cash collector or driver can record an online collection' };
+      }
       if (order.placedBySalesAssociate || order.salesAssociateId) {
         return { status: 400, message: 'Sales orders are managed in the Sales module' };
       }
@@ -592,16 +595,16 @@ const recordCollection = (method) => async (req, res) => {
         }
         Object.assign(fields, {
           paymentMethod: 'Online',
-          paymentStatus: isAssignedCollector ? 'Completed' : 'Pending',
+          paymentStatus: 'Completed',
           onlineTransactionId: transactionId.trim(),
-          onlinePaymentStatus: isAssignedCollector ? 'Verified' : 'Pending',
-          onlineVerifiedAt: isAssignedCollector ? now : null,
+          onlinePaymentStatus: 'Verified',
+          onlineVerifiedAt: now,
           onlineVerifiedBy: null,
           onlineRemarks: notes?.trim() || '',
-          paidAt: isAssignedCollector ? now : null
+          paidAt: now
         });
-        message = isAssignedCollector ? 'Online payment completed' : 'Online payment recorded and awaiting verification';
-        historyStatus = isAssignedCollector ? 'Online Completed' : 'Online Pending Verification';
+        message = 'Online payment completed';
+        historyStatus = 'Online Completed';
       }
 
       const updatedOrder = await OrderModel.findByIdAndUpdate(order._id, {
