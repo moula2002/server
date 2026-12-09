@@ -196,6 +196,65 @@ router.get('/profile', protect, async (req, res) => {
   }
 });
 
+const collectorAssignedOrderFields = [
+  '_id', 'orderNumber', 'orderRef', 'userId', 'type', 'createdAt', 'totalAmount', 'codCollectedAmount',
+  'paymentMethod', 'paymentStatus', 'codRemarks',
+  // These fields are used to calculate the collection status and verification flag.
+  'orderStatus', 'codCollectionStatus', 'onlineTransactionId', 'onlinePaymentStatus',
+  'shippingAddress.name', 'shippingAddress.phone', 'shippingAddress.address',
+  'shippingAddress.city', 'shippingAddress.state', 'shippingAddress.pincode',
+  'deliverySlot.startTime', 'deliverySlot.endTime',
+  'items.name', 'items.quantity', 'items.price', 'items.image',
+  'items.seller.sellerId', 'items.seller.name', 'items.seller.phone', 'items.seller.address'
+].join(' ');
+
+const formatCollectorAssignedOrder = (order) => {
+  const { collectedAmount, collectionStatus } = getCollectionBalance(order);
+  const address = order.shippingAddress || {};
+  const slot = order.deliverySlot;
+
+  return {
+    _id: order._id.toString(),
+    orderNumber: order.orderNumber,
+    ...(order.orderNumber == null && order.orderRef ? { orderRef: order.orderRef } : {}),
+    type: order.type,
+    createdAt: order.createdAt,
+    totalAmount: order.totalAmount,
+    collectedAmount,
+    paymentMethod: order.paymentMethod,
+    paymentStatus: order.paymentStatus,
+    collectionStatus,
+    onlineVerificationPending: isOnlineVerificationPending(order),
+    ...(typeof order.codRemarks === 'string' ? { codRemarks: order.codRemarks } : {}),
+    shippingAddress: {
+      name: address.name,
+      phone: String(address.phone ?? '').trim() || String(order.userId?.phone ?? '').trim() || address.phone,
+      address: address.address,
+      city: address.city,
+      state: address.state,
+      pincode: address.pincode
+    },
+    ...(slot?.startTime && slot.endTime ? {
+      deliverySlot: { startTime: slot.startTime, endTime: slot.endTime }
+    } : {}),
+    items: (order.items || []).map(item => {
+      const seller = item.seller || {};
+      return {
+        name: item.name,
+        quantity: item.quantity,
+        price: item.price,
+        ...(item.image ? { image: item.image } : {}),
+        seller: {
+          sellerId: seller.sellerId?.toString(),
+          name: seller.name,
+          ...(seller.phone ? { phone: seller.phone } : {}),
+          address: seller.address
+        }
+      };
+    })
+  };
+};
+
 const handleGetAssignedOrders = async (req, res) => {
   try {
     if (!isCollectionAdmin(req) && (
@@ -206,11 +265,22 @@ const handleGetAssignedOrders = async (req, res) => {
     }
     const collectorId = req.query.collectorId || req.user._id;
     const OrderModel = req.models?.Order || Order;
-    const orders = await OrderModel.find({
+    const query = OrderModel.find({
       placedBySalesAssociate: { $ne: true },
       salesAssociateId: null,
       $or: [{ cashPersonId: collectorId }, { cashPersonId: null, driverId: collectorId }]
-    })
+    });
+
+    if (req.baseUrl === '/api/cashcollectors' && req.user.role === 'cash_collector') {
+      const orders = await query
+        .select(collectorAssignedOrderFields)
+        .populate('userId', 'phone -_id')
+        .sort({ createdAt: -1 })
+        .lean();
+      return res.json(orders.map(formatCollectorAssignedOrder));
+    }
+
+    const orders = await query
       .populate('userId', 'name email phone role businessName companyName')
       .populate('driverId', 'name phone vehicleNo vehicleDetails')
       .populate('cashPersonId', 'name phone email type')
