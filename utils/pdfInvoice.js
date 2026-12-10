@@ -247,20 +247,17 @@ const generateSellerInvoicePDF = async ({
       const metaBoxHeight = 30;
       doc.roundedRect(PAGE_LEFT, metaBoxY, CONTENT_WIDTH, metaBoxHeight, 4).fillAndStroke(lightBg, borderColor);
 
-      const cellWidth = CONTENT_WIDTH / 4;
+      const cellWidth = CONTENT_WIDTH / 3;
       const metaLabels = [
         { label: 'NUMBER OF INVOICE', val: invoiceNumStr.startsWith('#') || invoiceNumStr.startsWith('INV') ? invoiceNumStr : `#${invoiceNumStr}` },
         { label: isManualBulkInvoice ? 'S.NO' : 'S.NO / ORDER', val: orderRefStr },
-        { label: 'BILLING PERIOD', val: billingPeriodStr },
-        { label: 'SETTLEMENT STATUS', val: (invoice.status || 'Pending').toUpperCase() }
+        { label: 'BILLING PERIOD', val: billingPeriodStr }
       ];
 
       metaLabels.forEach((item, i) => {
         const xPos = PAGE_LEFT + (i * cellWidth) + 8;
         doc.font('Helvetica-Bold').fontSize(6.5).fillColor(mutedColor).text(item.label, xPos, metaBoxY + 5, { lineBreak: false });
-        doc.font('Helvetica-Bold').fontSize(8.5).fillColor(
-          item.label.includes('STATUS') ? (item.val === 'CLEARED' ? successColor : '#d97706') : secondaryColor
-        ).text(item.val, xPos, metaBoxY + 16, { lineBreak: false });
+        doc.font('Helvetica-Bold').fontSize(8.5).fillColor(secondaryColor).text(item.val, xPos, metaBoxY + 16, { lineBreak: false });
       });
 
       const imageSectionTop = metaBoxY + metaBoxHeight + 14;
