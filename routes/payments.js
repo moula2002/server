@@ -731,7 +731,7 @@ router.get('/online-orders', protect, async (req, res) => {
         sellers,
         onlinePaymentAmount: round2(order.totalAmount || 0),
         paymentGateway: gateway,
-        transactionId: order.onlineTransactionId || order.pickupCode || order._id.toString(),
+        transactionId: order.onlineTransactionId || null,
         paymentDate: order.paidAt || order.createdAt,
         orderStatus: order.orderStatus,
         paymentVerificationStatus: verificationStatus,
@@ -756,6 +756,10 @@ router.get('/online-orders', protect, async (req, res) => {
 // @desc    Admin updates Online order verification and settlement status
 router.put('/online-orders/:orderId/status', protect, async (req, res) => {
   try {
+    if (!req.admin || req.admin.role === 'cash_collector') {
+      return res.status(403).json({ message: 'Admin authorization is required' });
+    }
+
     const { orderId } = req.params;
     const { 
       action, 
