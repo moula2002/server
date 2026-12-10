@@ -488,7 +488,7 @@ router.get('/reconciliation', protect, requireAdminRole, async (req, res) => {
       },
       collectorSummaries,
       tasks: assignedTasks,
-      eligibleOrders: tasks.filter(t => t.collectionStatus !== 'Completed' && t.collectionStatus !== 'Cancelled' && !t.onlineVerificationPending),
+      eligibleOrders: tasks.filter(t => t.orderStatus === 'Delivered' && t.collectionStatus !== 'Completed' && t.collectionStatus !== 'Cancelled' && !t.onlineVerificationPending),
       collectors: collectors.map(c => ({ _id: c._id, name: c.name, phone: c.phone, email: c.email, type: c.type, status: c.status })),
       drivers: drivers.map(d => ({ _id: d._id, name: d.name, phone: d.phone, vehicleNo: d.vehicleNo || d.vehicleDetails, type: d.type, cashManagement: Boolean(d.cashManagement), wallet: d.wallet || 0 }))
     });
@@ -518,6 +518,9 @@ router.post('/assign', protect, requireAdminRole, async (req, res) => {
     }
     if (order.placedBySalesAssociate || order.salesAssociateId) {
       return res.status(400).json({ message: 'Sales orders are managed in the Sales module and cannot be assigned in Cash Management' });
+    }
+    if (collectorType !== 'driver' && order.orderStatus !== 'Delivered') {
+      return res.status(400).json({ message: 'Cash Collector can be assigned only after order delivery.' });
     }
 
     const expectedAmount = round2(order.totalAmount || 0);
