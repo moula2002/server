@@ -952,12 +952,13 @@ router.get('/returns', protect, async (req, res) => {
         { sellerId: sellerIdStr },
         { seller: sellerId }
       ]
-    }).select('_id').lean();
+    }).select('_id sellerPrice sellerB2bPrice basePrice normalPrice').lean();
 
     console.log(`[Seller Returns] sellerId=${sellerIdStr}, products found=${sellerProducts.length}`);
 
     const productIds = sellerProducts.map(p => p._id);
     const productIdsStr = productIds.map(id => id.toString());
+    const productMap = new Map(sellerProducts.map(p => [p._id.toString(), p]));
 
     // 2. Find orders with return requests — search by:
     //    a) Item productId matching seller's products
@@ -1001,16 +1002,26 @@ router.get('/returns', protect, async (req, res) => {
     // Filter order items to only show returned items belonging to this seller
     const filteredOrders = orders
       .map(order => {
-        order.items = order.items.filter(item => {
-          if (!item.returnStatus || item.returnStatus === 'None') return false;
-          if (!RETURN_STATUSES.includes(item.returnStatus)) return false;
+        order.items = order.items
+          .filter(item => {
+            if (!item.returnStatus || item.returnStatus === 'None') return false;
+            if (!RETURN_STATUSES.includes(item.returnStatus)) return false;
 
-          // Match by productId OR by seller.sellerId embedded in item
-          const itemProductIdStr = item.productId ? item.productId.toString() : '';
-          const itemSellerIdStr = item.seller?.sellerId ? item.seller.sellerId.toString() : '';
+            // Match by productId OR by seller.sellerId embedded in item
+            const itemProductIdStr = item.productId ? item.productId.toString() : '';
+            const itemSellerIdStr = item.seller?.sellerId ? item.seller.sellerId.toString() : '';
 
-          return productIdsStr.includes(itemProductIdStr) || itemSellerIdStr === sellerIdStr;
-        });
+            return productIdsStr.includes(itemProductIdStr) || itemSellerIdStr === sellerIdStr;
+          })
+          .map(item => {
+            const prod = item.productId ? productMap.get(item.productId.toString()) : null;
+            const sellerUnitPrice = item.sellerPrice ?? item.sellerB2bPrice ?? item.basePrice ?? item.normalPrice
+              ?? prod?.sellerPrice ?? prod?.sellerB2bPrice ?? prod?.basePrice ?? prod?.normalPrice ?? item.price ?? 0;
+            return {
+              ...item,
+              sellerPrice: Number(sellerUnitPrice) || 0
+            };
+          });
         // Expose only this seller's handover info, never customer return OTP or other sellers' OTPs
         const myReturnPickup = Array.isArray(order.sellerReturnPickups)
           ? order.sellerReturnPickups.find(sp => sp.sellerId && sp.sellerId.toString() === sellerIdStr) || null
