@@ -777,6 +777,13 @@ router.put('/online-orders/:orderId/status', protect, async (req, res) => {
       return res.status(404).json({ message: 'Order not found' });
     }
 
+    const submission = order.codCollectionHistory?.at(-1);
+    if (order.paymentStatus === 'Pending' && order.onlinePaymentStatus === 'Pending' &&
+        submission?.status === 'Online Pending Verification' && submission.collectorRole === 'cash_collector' &&
+        (action === 'VERIFY_PAYMENT' || onlinePaymentStatus !== undefined)) {
+      return res.status(409).json({ message: 'Review this cash collector payment in Cash Management' });
+    }
+
     const prevVerificationStatus = order.onlinePaymentStatus || (order.paymentStatus === 'Completed' ? 'Verified' : 'Pending');
     const prevSettlementStatus = order.sellerSettlementStatus || 'Pending';
     let auditAction = 'STATUS_UPDATED';

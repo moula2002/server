@@ -668,16 +668,16 @@ const recordCollection = (method) => async (req, res) => {
         }
         Object.assign(fields, {
           paymentMethod: 'Online',
-          paymentStatus: 'Completed',
+          paymentStatus: isAssignedCollector ? 'Pending' : 'Completed',
           onlineTransactionId: transactionId.trim(),
-          onlinePaymentStatus: 'Verified',
-          onlineVerifiedAt: now,
+          onlinePaymentStatus: isAssignedCollector ? 'Pending' : 'Verified',
+          onlineVerifiedAt: isAssignedCollector ? null : now,
           onlineVerifiedBy: null,
           onlineRemarks: notes?.trim() || '',
-          paidAt: now
+          paidAt: isAssignedCollector ? null : now
         });
-        message = 'Online payment completed';
-        historyStatus = 'Online Completed';
+        message = isAssignedCollector ? 'Online payment awaiting verification' : 'Online payment completed';
+        historyStatus = isAssignedCollector ? 'Online Pending Verification' : 'Online Completed';
       }
 
       const updatedOrder = await OrderModel.findByIdAndUpdate(order._id, {
@@ -715,6 +715,74 @@ const recordCollection = (method) => async (req, res) => {
 router.post('/collections/pending', protect, recordCollection('pending'));
 router.post('/collections/cash', protect, recordCollection('cash'));
 router.post('/collections/online', protect, recordCollection('online'));
+
+router.put('/collections/:orderId/online-review', protect, requireAdminRole, async (req, res) => {
+  const { orderId } = req.params;
+  const { action, transactionId, submissionId } = req.body || {};
+  if (!mongoose.isObjectIdOrHexString(orderId) || !mongoose.isObjectIdOrHexString(submissionId) ||
+      !['accept', 'reject'].includes(action) || typeof transactionId !== 'string' || !transactionId.trim()) {
+    return res.status(400).json({ message: 'A valid order, submission, transaction ID and review action are required' });
+  }
+
+  try {
+    const OrderModel = req.models?.Order || Order;
+    const reference = transactionId.trim();
+    const filter = {
+      _id: orderId,
+      paymentMethod: 'Online',
+      paymentStatus: 'Pending',
+      onlinePaymentStatus: 'Pending',
+      onlineTransactionId: reference,
+      codCashCredited: { $ne: true },
+      codCollectionStatus: { $nin: ['Cancelled', 'Collected', 'Verified'] },
+      orderStatus: { $nin: ['Cancelled', 'Returned', 'Rejected', 'Rejected by Seller'] }
+    };
+    const order = await OrderModel.findOne(filter).select('cashPersonId codCollectionHistory updatedAt');
+    const submission = order?.codCollectionHistory?.at(-1);
+    if (!order?.cashPersonId || String(submission?._id) !== submissionId ||
+        submission.status !== 'Online Pending Verification' || submission.collectorRole !== 'cash_collector' ||
+        String(submission.collectorId) !== String(order.cashPersonId)) {
+      return res.status(409).json({ message: 'This cash collector payment is no longer pending review. Refresh the order.' });
+    }
+
+    const accepted = action === 'accept';
+    const now = new Date();
+    const admin = req.admin || req.user;
+    const updated = await OrderModel.findOneAndUpdate(
+      { ...filter, cashPersonId: order.cashPersonId, updatedAt: order.updatedAt },
+      {
+        $set: {
+          paymentStatus: accepted ? 'Paid' : 'Pending',
+          onlinePaymentStatus: accepted ? 'Verified' : 'Failed',
+          onlineVerifiedAt: accepted ? now : null,
+          onlineVerifiedBy: accepted ? { id: admin._id, name: admin.name } : null,
+          paidAt: accepted ? now : null
+        },
+        $push: {
+          codCollectionHistory: {
+            collectorId: admin._id,
+            collectorName: admin.name || 'Admin',
+            collectorRole: admin.role,
+            status: accepted ? 'Online Payment Accepted' : 'Online Payment Rejected',
+            notes: `Transaction ID: ${reference}`,
+            collectedAt: now
+          }
+        }
+      },
+      { returnDocument: 'after', runValidators: true }
+    );
+    if (!updated) {
+      return res.status(409).json({ message: 'This payment changed during review. Refresh the order.' });
+    }
+    res.json({
+      message: accepted ? 'Online payment marked as paid' : 'Online payment rejected. The collector can collect again.',
+      paymentStatus: updated.paymentStatus
+    });
+  } catch (error) {
+    console.error('Online collection review error:', error.name, error.code);
+    res.status(500).json({ message: 'Could not review the online payment' });
+  }
+});
 
 router.handleGetAssignedOrders = handleGetAssignedOrders;
 router.recordCollection = recordCollection;
