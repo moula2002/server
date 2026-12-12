@@ -160,8 +160,25 @@ const protectImage = async (req, res, next) => {
       return res.status(401).json({ message: 'Invalid token payload' });
     }
 
-    // 1. Check Admin in Global DB
+    // 1. Check Admin in Global DB (or Tenant DBs)
     let account = await Admin.findById(decoded.id).select('-password');
+    if (!account && decoded.locationId) {
+      try {
+        const tenantConn = await connectDBByLocation(decoded.locationId, decoded.dbName);
+        const TenantAdmin = tenantConn.models?.Admin || tenantConn.model('Admin', Admin.schema);
+        account = await TenantAdmin.findById(decoded.id).select('-password');
+      } catch (e) {}
+    }
+    if (!account) {
+      const connections = getTenantConnections();
+      for (const tenantConn of Object.values(connections)) {
+        try {
+          const TenantAdmin = tenantConn.models?.Admin || tenantConn.model('Admin', Admin.schema);
+          account = await TenantAdmin.findById(decoded.id).select('-password');
+          if (account) break;
+        } catch (e) {}
+      }
+    }
     if (account) {
       req.admin = account;
       req.user = account;
@@ -1303,6 +1320,21 @@ router.get('/:id/images/:imageId', protectImage, async (req, res) => {
     let imageDoc = null;
     if (imageId !== 'legacy' && mongoose.Types.ObjectId.isValid(imageId)) {
       imageDoc = await InvoiceImageModel.findOne({ _id: imageId, invoiceId: invoice._id });
+      if (!imageDoc) {
+        try {
+          imageDoc = await InvoiceImage.findOne({ _id: imageId, invoiceId: invoice._id });
+        } catch (e) {}
+      }
+      if (!imageDoc) {
+        const connections = getTenantConnections();
+        for (const tenantConn of Object.values(connections)) {
+          try {
+            const TenantImg = tenantConn.models?.InvoiceImage || tenantConn.model('InvoiceImage', InvoiceImage.schema);
+            imageDoc = await TenantImg.findOne({ _id: imageId, invoiceId: invoice._id });
+            if (imageDoc) break;
+          } catch (e) {}
+        }
+      }
     }
 
     let binaryData = null;
