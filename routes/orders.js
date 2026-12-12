@@ -1401,7 +1401,7 @@ router.get('/assigned-cash', protect, async (req, res) => {
 // @desc    Get orders assigned to the logged-in driver
 router.get('/driver/assigned', protect, async (req, res) => {
   try {
-    const { Order: OrderModel } = getModels(req);
+    const { Order: OrderModel, User: UserModel } = getModels(req);
     const orders = await OrderModel.find({
       $or: [
         {
@@ -1419,9 +1419,16 @@ router.get('/driver/assigned', protect, async (req, res) => {
       .populate('cashPersonId', 'name phone')
       .sort({ createdAt: -1 });
 
+    const customerIds = [...new Set(orders.map(order => order.userId?.toString()).filter(Boolean))];
+    const customers = customerIds.length
+      ? await UserModel.find({ _id: { $in: customerIds } }).select('businessName').lean()
+      : [];
+    const businessNames = new Map(customers.map(customer => [String(customer._id), customer.businessName]));
+
     // Map orderStatus for return orders so they don't get hidden by the 'delivered' filter in the app
     const modifiedOrders = orders.map(order => {
       const orderObj = order.toObject();
+      orderObj.businessName = businessNames.get(String(order.userId)) ?? null;
       if (orderObj.returnDriverId && orderObj.returnDriverId._id.toString() === req.user._id.toString()) {
         if (orderObj.orderStatus === 'Delivered') {
           orderObj.orderStatus = 'Return Pickup';
