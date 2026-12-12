@@ -528,18 +528,6 @@ router.post('/generate', protect, (req, res, next) => {
         numericInvoiceNumber = nextExpectedNumber;
       }
 
-      const duplicateInvoiceNum = await InvoiceModel.findOne({
-        sellerId: sellerId,
-        invoiceNumber: trimmedInvoiceNumber,
-        status: { $nin: ['Cancelled', 'Rejected'] }
-      });
-
-      if (duplicateInvoiceNum) {
-        return res.status(400).json({ 
-          message: `Invoice number "${trimmedInvoiceNumber}" has already been used for this seller. Please provide a different invoice number.` 
-        });
-      }
-
       sellerItemsInOrder.forEach(item => {
         if (item.returnStatus !== 'Returned to Seller') {
           const qty = Number(item.quantity) || 1;
@@ -581,18 +569,6 @@ router.post('/generate', protect, (req, res, next) => {
         }
       } else {
         numericInvoiceNumber = nextExpectedNumber;
-      }
-
-      const duplicate = await InvoiceModel.findOne({
-        sellerId: sellerId,
-        invoiceNumber: trimmedInvoiceNumber,
-        status: { $nin: ['Cancelled', 'Rejected'] }
-      });
-
-      if (duplicate) {
-        return res.status(400).json({ 
-          message: `Invoice number "${trimmedInvoiceNumber}" has already been used for this seller. Duplicate invoice numbers are not allowed.` 
-        });
       }
 
       const rangeResult = await calculateSellerOrdersForRange({ OrderModel, InvoiceModel, sellerId, seller, start, end });
@@ -997,9 +973,6 @@ router.post('/generate-batch', protect, (req, res, next) => {
         assignedInvNum = item.invoiceNumber.toString().trim();
         const p = parseInt(assignedInvNum.replace(/\D/g, ''), 10);
         assignedSeq = !isNaN(p) && p > 0 ? p : (currentMaxSeq + 1);
-        if (usedNumbers.has(assignedInvNum.toUpperCase()) || batchNumbers.has(assignedInvNum.toUpperCase())) {
-          return res.status(400).json({ message: `Invoice number "${assignedInvNum}" is already used or duplicate in this batch.` });
-        }
       } else {
         currentMaxSeq += 1;
         assignedSeq = currentMaxSeq;

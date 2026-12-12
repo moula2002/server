@@ -119,8 +119,8 @@ const sellerInvoiceSchema = new mongoose.Schema({
   }
 }, { timestamps: true });
 
-// Prevent duplicate invoice number for the same seller
-sellerInvoiceSchema.index({ sellerId: 1, invoiceNumber: 1 }, { unique: true });
+// Index by sellerId + invoiceNumber (non-unique so sellers can reuse invoice numbers)
+sellerInvoiceSchema.index({ sellerId: 1, invoiceNumber: 1 });
 sellerInvoiceSchema.index({ sellerId: 1, createdAt: -1 });
 
 module.exports = mongoose.model('SellerInvoice', sellerInvoiceSchema);
