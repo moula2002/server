@@ -133,6 +133,7 @@ router.post('/', protect, async (req, res) => {
 // @desc    Seller Login
 router.post('/login', async (req, res) => {
   const { email, password } = req.body;
+  const normalizedEmail = String(email || '').trim().toLowerCase();
   try {
     let user = null;
     let foundLocationId = null;
@@ -140,7 +141,7 @@ router.post('/login', async (req, res) => {
 
     // First try finding in the active (global or currently resolved) database
     const { Seller: SellerModel } = getModels(req);
-    user = await SellerModel.findOne({ email });
+    user = await SellerModel.findOne({ email: normalizedEmail });
 
     // If not found, search through all tenant DBs
     if (!user) {
@@ -164,7 +165,7 @@ router.post('/login', async (req, res) => {
           const tenantConn = await connectDBByLocation(locId, dbName);
           const TenantSeller = tenantConn.models.Seller || tenantConn.model('Seller', require('../models/Seller').schema);
           
-          const tenantUser = await TenantSeller.findOne({ email });
+          const tenantUser = await TenantSeller.findOne({ email: normalizedEmail });
           if (tenantUser) {
             user = tenantUser;
             foundLocationId = locId;
