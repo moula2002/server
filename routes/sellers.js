@@ -143,8 +143,15 @@ router.post('/login', async (req, res) => {
     const { Seller: SellerModel } = getModels(req);
     user = await SellerModel.findOne({ email: normalizedEmail });
 
-    // If not found, search through all tenant DBs
-    if (!user) {
+    const hasExplicitTenant = Boolean(
+      req.headers['x-tenant-id'] ||
+      req.headers['x-db-name'] ||
+      req.body.locationId ||
+      req.body.dbName
+    );
+
+    // Only search across all tenant DBs if no explicit tenant was selected
+    if (!user && !hasExplicitTenant) {
       const mongoose = require('mongoose');
       const URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/zudodb';
       const lastSlashIndex = URI.lastIndexOf('/');
