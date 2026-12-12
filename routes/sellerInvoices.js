@@ -1031,7 +1031,7 @@ router.post('/generate-batch', protect, (req, res, next) => {
 
       const start = item._parsedStart || null;
       const end = item._parsedEnd || null;
-      if (end) end.setHours(23, 59, 59, 999);
+      if (end && !item._isManualEntry) end.setHours(23, 59, 59, 999);
 
       const itemFiles = filesByInvoiceIndex[i] || [];
 
