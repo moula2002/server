@@ -399,6 +399,7 @@ const orderSchema = new mongoose.Schema({
   salesAssociateName: String,
   salesDeliveryOtpIssued: Boolean,
   salesDeliveryOtpHash: { type: String, select: false },
+  salesDeliveryOtpEncrypted: { type: String, select: false },
   isPrinted: {
     type: Boolean,
     default: false
