@@ -266,8 +266,12 @@ const handleGetAssignedOrders = async (req, res) => {
     const collectorId = req.query.collectorId || req.user._id;
     const OrderModel = req.models?.Order || Order;
     const query = OrderModel.find({
-      placedBySalesAssociate: { $ne: true },
-      salesAssociateId: null,
+      $and: [{
+        $or: [
+          { placedBySalesAssociate: { $ne: true }, salesAssociateId: null },
+          { placedBySalesAssociate: true, salesDeliveryOtpIssued: true, type: 'b2b' }
+        ]
+      }],
       $or: [{ cashPersonId: collectorId }, { cashPersonId: null, driverId: collectorId }]
     });
 
@@ -398,8 +402,12 @@ router.get('/reconciliation', protect, requireAdminRole, async (req, res) => {
 
     const [orders, collectors, drivers] = await Promise.all([
       OrderModel.find({
-        placedBySalesAssociate: { $ne: true },
-        salesAssociateId: null,
+        $and: [{
+          $or: [
+            { placedBySalesAssociate: { $ne: true }, salesAssociateId: null },
+            { placedBySalesAssociate: true, salesDeliveryOtpIssued: true, type: 'b2b' }
+          ]
+        }],
         $or: [
           { cashPersonId: { $ne: null } },
           { paymentMethod: { $in: ['COD', 'cod', 'Cash', 'cash', 'Cash at Delivery', 'UPI at Delivery'] } }
@@ -516,7 +524,7 @@ router.post('/assign', protect, requireAdminRole, async (req, res) => {
     if (!order) {
       return res.status(404).json({ message: 'Order not found' });
     }
-    if (order.placedBySalesAssociate || order.salesAssociateId) {
+    if ((order.placedBySalesAssociate || order.salesAssociateId) && !(order.type === 'b2b' && order.salesDeliveryOtpIssued)) {
       return res.status(400).json({ message: 'Sales orders are managed in the Sales module and cannot be assigned in Cash Management' });
     }
     if (collectorType !== 'driver' && order.orderStatus !== 'Delivered') {
@@ -617,7 +625,7 @@ const recordCollection = (method) => async (req, res) => {
       if (method === 'online' && !isAssignedCollector && !isAssignedDriver) {
         return { status: 403, message: 'Only the assigned cash collector or driver can record an online collection' };
       }
-      if (order.placedBySalesAssociate || order.salesAssociateId) {
+      if ((order.placedBySalesAssociate || order.salesAssociateId) && !(order.type === 'b2b' && order.salesDeliveryOtpIssued)) {
         return { status: 400, message: 'Sales orders are managed in the Sales module' };
       }
       if (['Cancelled', 'Returned', 'Rejected', 'Rejected by Seller'].includes(order.orderStatus) ||

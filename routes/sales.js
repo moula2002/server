@@ -5,6 +5,9 @@ const router = express.Router();
 const { protect } = require('../middleware/auth');
 const multiTenant = require('../middleware/multiTenant');
 const { getModel } = require('../utils/model_loader');
+const { getCentralConn, connectDBByLocation } = require('../utils/db_manager');
+const { aggregateGET } = require('../utils/aggregator');
+const { getDeliveryAddress } = require('../utils/b2bDeliveryAddress');
 const ordersRouter = require('./orders');
 
 const ALLOWED_ADMIN_ROLES = ['super_admin', 'superadmin', 'normal_admin', 'manager', 'logistics', 'accounting', 'b2b_admin'];
@@ -39,6 +42,17 @@ const formatCustomer = (userDoc) => {
     createdAt: u.createdAt
   };
 };
+
+// Default-database customers order from the default catalog, not the aggregate catalog.
+const defaultSalesCatalog = (list) => (req, res) => {
+  if (req.user?.role !== 'sales') return res.status(403).json({ message: 'Sales access required' });
+  const local = Object.assign(Object.create(req), {
+    db: mongoose.connection, locationId: null, models: null, tenantModels: null
+  });
+  return list(local, res, true);
+};
+router.get('/default-products', protect, defaultSalesCatalog(require('./products').listProducts));
+router.get('/default-categories', protect, defaultSalesCatalog(require('./categories').listCategories));
 
 // @route   GET /api/sales/b2b-customers
 // @desc    List B2B customers assigned to the authenticated sales user (or filtered by salesAssociateId for admins)
@@ -75,11 +89,29 @@ router.get('/b2b-customers', protect, multiTenant, async (req, res) => {
       filter.$or = orClauses;
     }
 
+    const fields = 'name businessName phone email businessAddress city state pincode savedAddresses salesAssociateId isVerified createdAt b2bDeliveryAddress b2bDeliveryPhone';
     const users = await UserModel.find(filter)
-      .select('-password')
+      .select(fields)
       .sort({ createdAt: -1 });
 
-    res.json({ customers: users.map(formatCustomer) });
+    if (req.user?.role !== 'sales') return res.json({ customers: users.map(formatCustomer) });
+
+    // Branches outside the signed-in context list only customers assigned to this salesperson.
+    const assigned = { role: 'b2b', salesAssociateId: req.user._id };
+    const acrossBranches = await aggregateGET('User', req, assigned, [], fields);
+    const GlobalUser = require('../models/User');
+    const globalUsers = UserModel === GlobalUser ? [] : await GlobalUser.find(assigned).select(fields).lean();
+    const customers = new Map();
+    const add = (user, locationId, locationName) => {
+      const { address, phone } = getDeliveryAddress(user);
+      customers.set(String(user._id), {
+        ...formatCustomer(user), ...address, phone, locationId, locationName
+      });
+    };
+    globalUsers.forEach(user => add(user, 'global'));
+    users.forEach(user => add(user, req.locationId || 'global'));
+    acrossBranches.forEach(user => add(user, user.locationId, user.locationName));
+    res.json({ customers: [...customers.values()] });
   } catch (error) {
     console.error('[GET /api/sales/b2b-customers] Error:', error);
     res.status(500).json({ message: error.message });
@@ -173,10 +205,40 @@ router.post('/b2b-orders', protect, multiTenant, async (req, res) => {
   if (!isSalesOrAdmin(req)) {
     return res.status(403).json({ message: 'Access denied. Sales or Admin role required.' });
   }
-  return ordersRouter.handleCreateOrder(req, res, {
+  const createOrder = () => ordersRouter.handleCreateOrder(req, res, {
     forceSalesOrder: true,
     wrapOrderResponse: true
   });
+  const locationId = req.body?.customerLocationId;
+  if (req.user.role !== 'sales' || !locationId || String(locationId) === String(req.locationId || 'global')) {
+    return createOrder();
+  }
+
+  // Reuse branch routing only after confirming the salesperson may order for this customer.
+  if (!mongoose.isObjectIdOrHexString(req.body.customerId) ||
+      (locationId !== 'global' && !mongoose.isObjectIdOrHexString(locationId))) {
+    return res.status(400).json({ message: 'Invalid customer or branch' });
+  }
+  const assignment = { _id: req.body.customerId, role: 'b2b', salesAssociateId: req.user._id };
+  if (locationId === 'global') {
+    const User = require('../models/User');
+    if (!await User.exists(assignment)) return res.status(403).json({ message: 'Customer is not assigned to you' });
+    req.db = mongoose.connection;
+    req.models = req.tenantModels = null;
+    req.locationId = req.dbName = null;
+    return createOrder();
+  }
+  const central = await getCentralConn();
+  const Location = central.models.Location || central.model('Location', require('../models/Location').schema);
+  const location = await Location.findOne({ _id: locationId, isActive: true }).select('dbName');
+  if (!location) return res.status(404).json({ message: 'Customer branch is unavailable' });
+  const connection = await connectDBByLocation(locationId, location.dbName);
+  const User = connection.models.User || connection.model('User', require('../models/User').schema);
+  if (!await User.exists(assignment)) return res.status(403).json({ message: 'Customer is not assigned to you' });
+  req.locationId = locationId;
+  req.dbName = connection.name;
+  req.isGlobalAccess = false;
+  return multiTenant(req, res, createOrder);
 });
 
 const resolveSalesExecutivesMap = async (req, salesIds) => {
@@ -301,6 +363,29 @@ router.get('/b2b-orders', protect, multiTenant, async (req, res) => {
 
     const salesMap = await resolveSalesExecutivesMap(req, orders.map(o => o.salesAssociateId));
     let formattedOrders = orders.map(o => formatSalesOrder(o, salesMap));
+    if (req.user.role === 'sales') {
+      const populate = [{ path: 'userId', select: 'name businessName' }];
+      const branchOrders = await aggregateGET('Order', req, filter, populate, '', { createdAt: -1 });
+      const GlobalOrder = require('../models/Order');
+      const globalOrders = OrderModel === GlobalOrder ? [] : await GlobalOrder.find(filter).populate(populate).lean();
+      const ownOrders = new Map();
+      for (const order of [...branchOrders, ...globalOrders, ...formattedOrders]) {
+        ownOrders.set(String(order._id), {
+          _id: order._id,
+          orderRef: order.orderRef,
+          orderNumber: order.orderNumber,
+          createdAt: order.createdAt,
+          orderStatus: order.orderStatus,
+          paymentStatus: order.paymentStatus,
+          totalAmount: order.totalAmount,
+          customerDetails: {
+            name: order.customerDetails?.name || order.shippingAddress?.name || order.userId?.name || '',
+            businessName: order.customerDetails?.businessName || order.userId?.businessName || ''
+          }
+        });
+      }
+      formattedOrders = [...ownOrders.values()].sort((a, b) => b.createdAt - a.createdAt);
+    }
 
     if (req.query.customerName && String(req.query.customerName).trim()) {
       const q = String(req.query.customerName).trim().toLowerCase();

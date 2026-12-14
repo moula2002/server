@@ -279,7 +279,7 @@ const canResendDeliveryOtp = (order) => {
 /**
  * Verify Delivery OTP and update order state
  */
-const verifyOrderDeliveryOtp = (order, inputOtp) => {
+const verifyOrderDeliveryOtp = (order, inputOtp, salesOtpMatches = null) => {
   if (order.orderStatus === 'Delivered') {
     return { success: false, message: 'Order is already marked as Delivered', code: 'ALREADY_DELIVERED' };
   }
@@ -287,7 +287,7 @@ const verifyOrderDeliveryOtp = (order, inputOtp) => {
     return { success: false, message: 'Cannot deliver a cancelled order', code: 'ORDER_CANCELLED' };
   }
 
-  if (!order.deliveryOtp) {
+  if (!order.deliveryOtp && salesOtpMatches === null) {
     return {
       success: false,
       message: 'No active delivery OTP found for this order. Please request or generate OTP first.',
@@ -318,9 +318,9 @@ const verifyOrderDeliveryOtp = (order, inputOtp) => {
   }
 
   const cleanInput = String(inputOtp || '').trim();
-  const cleanStored = String(order.deliveryOtp).trim();
+  const matches = salesOtpMatches ?? (cleanInput === String(order.deliveryOtp).trim());
 
-  if (cleanInput.length !== OTP_LENGTH || cleanInput !== cleanStored) {
+  if (cleanInput.length !== OTP_LENGTH || !matches) {
     order.deliveryOtpAttempts = (order.deliveryOtpAttempts || 0) + 1;
     const remaining = Math.max(0, MAX_OTP_ATTEMPTS - order.deliveryOtpAttempts);
 

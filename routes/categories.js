@@ -9,9 +9,9 @@ const getModels = (req) => req.models || {
 
 // @route   GET /api/categories
 // @desc    Get all categories with subcategories
-router.get('/', async (req, res) => {
+const listCategories = async (req, res, localOnly = false) => {
   try {
-    if (!req.locationId) {
+    if (!req.locationId && !localOnly) {
       const { aggregateGET } = require('../utils/aggregator');
       const categories = await aggregateGET('Category', req);
       const subCategories = await aggregateGET('SubCategory', req);
@@ -35,7 +35,9 @@ router.get('/', async (req, res) => {
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
-});
+};
+router.get('/', (req, res) => listCategories(req, res));
+router.listCategories = listCategories;
 
 // @route   POST /api/categories
 // @desc    Create a category
