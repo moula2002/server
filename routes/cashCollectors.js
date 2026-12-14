@@ -3,6 +3,7 @@ const router = express.Router();
 const jwt = require('jsonwebtoken');
 const mongoose = require('mongoose');
 const CashCollector = require('../models/CashCollector');
+const { requireEmployee, markAttendance, getEmployeeHistory } = require('./attendance');
 const Order = require('../models/Order');
 const { protect } = require('../middleware/auth');
 const { connectDBByLocation } = require('../utils/db_manager');
@@ -179,6 +180,9 @@ router.post('/login', async (req, res) => {
     res.status(500).json({ message: error.message });
   }
 });
+
+router.post('/attendance/mark', protect, requireEmployee('cash_collector'), markAttendance);
+router.get('/attendance', protect, requireEmployee('cash_collector'), getEmployeeHistory);
 
 // @route   GET /api/cashcollectors/profile
 // @desc    Get logged-in cash collector profile
