@@ -3,6 +3,7 @@ const router = express.Router();
 const Driver = require('../models/Driver');
 const Order = require('../models/Order');
 const { protect } = require('../middleware/auth');
+const { requireEmployee, markAttendance, getEmployeeHistory, getDriverAdminHistory } = require('./attendance');
 const bcrypt = require('bcryptjs');
 
 // Helper to get model safely (supports both req.models and model_loader)
@@ -145,86 +146,9 @@ router.post('/location', protect, async (req, res) => {
   }
 });
 
-// @route   POST /api/drivers/attendance/mark
-// @desc    Mark attendance for the current day
-// @access  Private (Driver only)
-router.post('/attendance/mark', protect, async (req, res) => {
-  try {
-    const AttendanceModel = getModelSafe('Attendance', req, null);
-    if (!AttendanceModel) return res.status(500).json({ message: 'Attendance model not found' });
-
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-
-    let attendance = await AttendanceModel.findOne({ driverId: req.user._id, date: today });
-    if (attendance) {
-      return res.status(400).json({ message: 'Attendance already marked for today' });
-    }
-
-    attendance = new AttendanceModel({
-      driverId: req.user._id,
-      date: today,
-      status: 'Present',
-      checkInTime: new Date(),
-    });
-
-    await attendance.save();
-    res.json(attendance);
-  } catch (error) {
-    res.status(500).json({ message: error.message });
-  }
-});
-
-// @route   GET /api/drivers/attendance
-// @desc    Get driver attendance history (last 7 days) from database
-// @access  Private (Driver only)
-router.get('/attendance', protect, async (req, res) => {
-  try {
-    const AttendanceModel = getModelSafe('Attendance', req, null);
-    const OrderModel = getModelSafe('Order', req, Order);
-    if (!AttendanceModel) return res.status(500).json({ message: 'Attendance model not found' });
-
-    const today = new Date();
-    today.setHours(23, 59, 59, 999);
-    
-    const attendanceHistory = [];
-    
-    // Loop through the last 7 days (including today as index 0)
-    for (let i = 0; i < 7; i++) {
-      const endOfDay = new Date(today);
-      endOfDay.setDate(endOfDay.getDate() - i);
-      
-      const startOfDay = new Date(endOfDay);
-      startOfDay.setHours(0, 0, 0, 0);
-      
-      const record = await AttendanceModel.findOne({
-        driverId: req.user._id,
-        date: { $gte: startOfDay, $lte: endOfDay }
-      });
-
-      let deliveriesCount = 0;
-      if (OrderModel) {
-        deliveriesCount = await OrderModel.countDocuments({
-          driverId: req.user._id,
-          orderStatus: 'Delivered',
-          updatedAt: { $gte: startOfDay, $lte: endOfDay }
-        });
-      }
-      
-      attendanceHistory.push({
-        date: startOfDay.toISOString(),
-        deliveriesCompleted: record && record.deliveriesCompleted !== undefined ? record.deliveriesCompleted : deliveriesCount,
-        status: record ? record.status : 'Absent',
-        checkInTime: record ? record.checkInTime : null,
-        target: 5
-      });
-    }
-    
-    res.json(attendanceHistory);
-  } catch (error) {
-    res.status(500).json({ message: error.message });
-  }
-});
+// Existing mobile clients use these self-service routes for both employee roles.
+router.post('/attendance/mark', protect, requireEmployee(), markAttendance);
+router.get('/attendance', protect, requireEmployee(), getEmployeeHistory);
 
 // @route   GET /api/drivers/:id/location
 // @desc    Fetch driver's current location (Admin only)
@@ -289,48 +213,7 @@ router.put('/:id', protect, async (req, res) => {
   }
 });
 
-// @route   GET /api/drivers/:id/attendance
-// @desc    Get a specific driver's attendance history (last 7 days) (Admin only)
-// @access  Private (Admin only)
-router.get('/:id/attendance', protect, async (req, res) => {
-  if (!req.admin && req.user.role !== 'admin') {
-    return res.status(403).json({ message: 'Only admins can fetch driver attendance history directly' });
-  }
-  try {
-    const AttendanceModel = getModelSafe('Attendance', req, null);
-    if (!AttendanceModel) return res.status(500).json({ message: 'Attendance model not found' });
-
-    const today = new Date();
-    today.setHours(23, 59, 59, 999);
-    
-    const attendanceHistory = [];
-    
-    // Loop through the last 7 days (including today as index 0)
-    for (let i = 0; i < 7; i++) {
-      const endOfDay = new Date(today);
-      endOfDay.setDate(endOfDay.getDate() - i);
-      
-      const startOfDay = new Date(endOfDay);
-      startOfDay.setHours(0, 0, 0, 0);
-      
-      const attendanceDoc = await AttendanceModel.findOne({
-        driverId: req.params.id,
-        date: { $gte: startOfDay, $lte: endOfDay }
-      });
-      
-      attendanceHistory.push({
-        date: startOfDay.toISOString(),
-        deliveriesCompleted: attendanceDoc ? (attendanceDoc.deliveriesCompleted || 0) : 0,
-        status: attendanceDoc ? (attendanceDoc.status || 'Absent') : 'Absent',
-        target: 5
-      });
-    }
-    
-    res.json(attendanceHistory);
-  } catch (error) {
-    res.status(500).json({ message: error.message });
-  }
-});
+router.get('/:id/attendance', protect, getDriverAdminHistory);
 
 // @route   DELETE /api/drivers/:id
 // @desc    Delete a driver
