@@ -8,6 +8,7 @@ const { getModel } = require('../utils/model_loader');
 const { getCentralConn, connectDBByLocation } = require('../utils/db_manager');
 const { aggregateGET } = require('../utils/aggregator');
 const { getDeliveryAddress } = require('../utils/b2bDeliveryAddress');
+const { getSalesHistoryDeliveryOtp } = require('../utils/salesDeliveryOtp');
 const ordersRouter = require('./orders');
 
 const ALLOWED_ADMIN_ROLES = ['super_admin', 'superadmin', 'normal_admin', 'manager', 'logistics', 'accounting', 'b2b_admin'];
@@ -356,20 +357,22 @@ router.get('/b2b-orders', protect, multiTenant, async (req, res) => {
       }
     }
 
-    const orders = await OrderModel.find(filter)
+    const ordersQuery = OrderModel.find(filter)
       .populate('userId', 'name businessName phone email businessAddress city state pincode savedAddresses')
       .populate('items.productId', 'name imageUrl image')
       .sort({ createdAt: -1 });
 
-    const salesMap = await resolveSalesExecutivesMap(req, orders.map(o => o.salesAssociateId));
-    let formattedOrders = orders.map(o => formatSalesOrder(o, salesMap));
+    let formattedOrders;
     if (req.user.role === 'sales') {
+      const otpSelect = '+salesDeliveryOtpEncrypted';
       const populate = [{ path: 'userId', select: 'name businessName' }];
-      const branchOrders = await aggregateGET('Order', req, filter, populate, '', { createdAt: -1 });
+      const branchOrders = await aggregateGET('Order', req, filter, populate, otpSelect, { createdAt: -1 });
       const GlobalOrder = require('../models/Order');
-      const globalOrders = OrderModel === GlobalOrder ? [] : await GlobalOrder.find(filter).populate(populate).lean();
+      const globalOrders = OrderModel === GlobalOrder ? [] : await GlobalOrder.find(filter).select(otpSelect).populate(populate).lean();
+      const orders = await ordersQuery.select(otpSelect).lean();
       const ownOrders = new Map();
-      for (const order of [...branchOrders, ...globalOrders, ...formattedOrders]) {
+      for (const order of [...branchOrders, ...globalOrders, ...orders]) {
+        const deliveryOtp = getSalesHistoryDeliveryOtp(order, req.user);
         ownOrders.set(String(order._id), {
           _id: order._id,
           orderRef: order.orderRef,
@@ -378,13 +381,19 @@ router.get('/b2b-orders', protect, multiTenant, async (req, res) => {
           orderStatus: order.orderStatus,
           paymentStatus: order.paymentStatus,
           totalAmount: order.totalAmount,
+          ...(deliveryOtp ? { deliveryOtp } : {}),
           customerDetails: {
-            name: order.customerDetails?.name || order.shippingAddress?.name || order.userId?.name || '',
-            businessName: order.customerDetails?.businessName || order.userId?.businessName || ''
+            name: order.shippingAddress?.name || order.userId?.name || '',
+            businessName: order.userId?.businessName || ''
           }
         });
       }
       formattedOrders = [...ownOrders.values()].sort((a, b) => b.createdAt - a.createdAt);
+      res.set('Cache-Control', 'private, no-store');
+    } else {
+      const orders = await ordersQuery;
+      const salesMap = await resolveSalesExecutivesMap(req, orders.map(o => o.salesAssociateId));
+      formattedOrders = orders.map(o => formatSalesOrder(o, salesMap));
     }
 
     if (req.query.customerName && String(req.query.customerName).trim()) {

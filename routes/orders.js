@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
+const { encryptSalesDeliveryOtp } = require('../utils/salesDeliveryOtp');
 const { resolveShippingAddress } = require('../utils/b2bDeliveryAddress');
 const { protect } = require('../middleware/auth');
 const sendEmail = require('../utils/email');
@@ -956,7 +957,10 @@ const handleCreateOrder = async (req, res, options = {}) => {
     });
 
     const salesOtp = placedBySalesperson ? generate6DigitOTP() : null;
-    if (salesOtp) order.salesDeliveryOtpHash = await bcrypt.hash(salesOtp, 10);
+    if (salesOtp) {
+      order.salesDeliveryOtpHash = await bcrypt.hash(salesOtp, 10);
+      order.salesDeliveryOtpEncrypted = encryptSalesDeliveryOtp(order, salesOtp);
+    }
     const createdOrder = await order.save();
 
     // Decrease stock for each item now that the order is successfully created
@@ -968,7 +972,9 @@ const handleCreateOrder = async (req, res, options = {}) => {
     if (salesOtp) {
       const obj = createdOrder.toObject();
       delete obj.salesDeliveryOtpHash;
+      delete obj.salesDeliveryOtpEncrypted;
       const payload = { ...obj, deliveryOtp: salesOtp };
+      res.set('Cache-Control', 'private, no-store');
       return res.status(201).json(options.wrapOrderResponse ? { ...payload, order: payload } : payload);
     }
     if (options.wrapOrderResponse) {
