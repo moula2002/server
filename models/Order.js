@@ -396,6 +396,9 @@ const orderSchema = new mongoose.Schema({
     ref: 'Admin',
     default: null
   },
+  salesAssociateName: String,
+  salesDeliveryOtpIssued: Boolean,
+  salesDeliveryOtpHash: { type: String, select: false },
   isPrinted: {
     type: Boolean,
     default: false

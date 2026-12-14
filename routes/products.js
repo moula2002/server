@@ -276,7 +276,7 @@ const upload = multer({
 
 // @route   GET /api/products
 // @desc    Get all products
-router.get('/', async (req, res) => {
+const listProducts = async (req, res, localOnly = false) => {
   const fs = require('fs');
   fs.appendFileSync('debug-products.txt', `[DEBUG-PRODUCTS] GET /api/products hit! locationId: ${req.locationId}, dbName: ${req.dbName}\n`);
   try {
@@ -315,7 +315,7 @@ router.get('/', async (req, res) => {
       ];
     }
 
-    if (!req.locationId) {
+    if (!req.locationId && !localOnly) {
       // Global Access - Aggregate from all active tenant databases!
       const { aggregateGET } = require('../utils/aggregator');
       const products = await aggregateGET('Product', req, filter, ['categoryId', 'subCategoryId']);
@@ -413,7 +413,9 @@ router.get('/', async (req, res) => {
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
-});
+};
+router.get('/', (req, res) => listProducts(req, res));
+router.listProducts = listProducts;
 
 // @route   GET /api/products/custom-units
 // @desc    Get all custom packaging and measurement units for the authenticated seller

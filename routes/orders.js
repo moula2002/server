@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const mongoose = require('mongoose');
+const bcrypt = require('bcryptjs');
 const { resolveShippingAddress } = require('../utils/b2bDeliveryAddress');
 const { protect } = require('../middleware/auth');
 const sendEmail = require('../utils/email');
@@ -519,6 +520,7 @@ const handleCreateOrder = async (req, res, options = {}) => {
     let isSalesOrder = false;
     let salesAssociateId = null;
     let targetCustomer = req.user;
+    const placedBySalesperson = req.user.role === 'sales';
 
     if (req.user.role === 'sales' || options.forceSalesOrder) {
       const { customerId } = req.body;
@@ -528,7 +530,7 @@ const handleCreateOrder = async (req, res, options = {}) => {
       const { getModel } = require('../utils/model_loader');
       const UserModel = getModel('User', req);
       const customer = await UserModel.findById(customerId);
-      if (!customer) {
+      if (!customer || customer.role !== 'b2b') {
         return res.status(404).json({ message: 'Target customer B2B account not found' });
       }
       if (req.user.role === 'sales') {
@@ -545,17 +547,6 @@ const handleCreateOrder = async (req, res, options = {}) => {
       isSalesOrder = true;
       salesAssociateId = req.user.role === 'sales' ? req.user._id : (customer.salesAssociateId || req.user._id);
 
-      if (customer.role !== 'b2b' && (!shippingAddress || !shippingAddress.address)) {
-        const saved = Array.isArray(customer.savedAddresses) && customer.savedAddresses[0];
-        shippingAddress = {
-          name: shippingAddress?.name || saved?.name || customer.name,
-          phone: shippingAddress?.phone || saved?.phone || customer.phone,
-          address: shippingAddress?.address || saved?.address || customer.businessAddress || '',
-          city: shippingAddress?.city || saved?.city || customer.city || '',
-          state: shippingAddress?.state || saved?.state || customer.state || '',
-          pincode: shippingAddress?.pincode || saved?.pincode || customer.pincode || ''
-        };
-      }
     }
 
     if (targetUserRole === 'b2b') {
@@ -567,6 +558,7 @@ const handleCreateOrder = async (req, res, options = {}) => {
     // Early deduplication check: prevent accidental double-submission within 5 seconds
     const recentDuplicate = await OrderModel.findOne({
       userId: targetUserId,
+      ...(isSalesOrder ? { salesAssociateId } : {}),
       orderStatus: 'Pending',
       createdAt: { $gte: new Date(Date.now() - 5000) }
     }).sort({ createdAt: -1 });
@@ -574,7 +566,7 @@ const handleCreateOrder = async (req, res, options = {}) => {
     if (recentDuplicate && recentDuplicate.items.length === items.length) {
       const isExactMatch = items.every(it => {
         const pId = (it.product || it.id || it._id)?.toString();
-        const vSize = it.variantSize || it.selectedPacketSize;
+        const vSize = it.variantSize || it.selectedPacketSize || (isSalesOrder ? it.sizeName : null);
         return recentDuplicate.items.some(di =>
           di.productId?.toString() === pId &&
           Number(di.quantity) === Number(it.quantity) &&
@@ -582,6 +574,9 @@ const handleCreateOrder = async (req, res, options = {}) => {
         );
       });
       if (isExactMatch) {
+        if (placedBySalesperson) {
+          return res.status(409).json({ message: 'This Sales order was already placed. Check Order History.' });
+        }
         return res.status(200).json(recentDuplicate);
       }
     }
@@ -886,11 +881,9 @@ const handleCreateOrder = async (req, res, options = {}) => {
     }
     // --- End Minimum Bill Check ---
 
-    // Generate Pickup OTPs (Sales Orders are managed by Admin/Sales only — do not create seller pickup entries)
+    // Generate pickup OTPs for all seller orders.
     const globalPickupOtp = generateOTP(6);
-    const uniqueSellerIds = isSalesOrder
-      ? []
-      : [...new Set(enrichedItems.filter(i => i.seller?.sellerId).map(i => i.seller.sellerId.toString()))];
+    const uniqueSellerIds = [...new Set(enrichedItems.filter(i => i.seller?.sellerId).map(i => i.seller.sellerId.toString()))];
     const isMultiSeller = uniqueSellerIds.length > 1;
 
     const sellerPickups = uniqueSellerIds.map(id => ({
@@ -900,6 +893,10 @@ const handleCreateOrder = async (req, res, options = {}) => {
     }));
 
     let finalDeliverySlot = deliverySlot;
+    if (isSalesOrder && typeof deliverySlot === 'string') {
+      const [startTime, endTime] = deliverySlot.split(' - ');
+      finalDeliverySlot = { startTime, endTime };
+    }
     let locationIdForCheck = req.locationId || req.user.locationId;
     let isBangalore = true;
     if (locationIdForCheck && finalDeliverySlot) {
@@ -952,11 +949,14 @@ const handleCreateOrder = async (req, res, options = {}) => {
       deliverySlot: finalDeliverySlot,
       placedBySalesAssociate: isSalesOrder,
       salesAssociateId: salesAssociateId,
+      ...(placedBySalesperson ? { salesAssociateName: req.user.name, salesDeliveryOtpIssued: true } : {}),
       invoiceSequence,
       orderRef,
       invoiceNumber
     });
 
+    const salesOtp = placedBySalesperson ? generate6DigitOTP() : null;
+    if (salesOtp) order.salesDeliveryOtpHash = await bcrypt.hash(salesOtp, 10);
     const createdOrder = await order.save();
 
     // Decrease stock for each item now that the order is successfully created
@@ -965,6 +965,12 @@ const handleCreateOrder = async (req, res, options = {}) => {
       await checkAndNotifyLowStock(result, item, req);
     }
 
+    if (salesOtp) {
+      const obj = createdOrder.toObject();
+      delete obj.salesDeliveryOtpHash;
+      const payload = { ...obj, deliveryOtp: salesOtp };
+      return res.status(201).json(options.wrapOrderResponse ? { ...payload, order: payload } : payload);
+    }
     if (options.wrapOrderResponse) {
       const obj = createdOrder.toObject ? createdOrder.toObject() : createdOrder;
       return res.status(201).json({ ...obj, order: createdOrder });
@@ -1020,21 +1026,33 @@ router.get('/myorders', protect, async (req, res) => {
 // @access  Private
 router.get('/admin/all', protect, async (req, res) => {
   try {
-    let orderFilter = {
-      placedBySalesAssociate: { $ne: true },
-      salesAssociateId: null
-    };
+    const regularOrders = { placedBySalesAssociate: { $ne: true }, salesAssociateId: null };
+    const salesOrders = { placedBySalesAssociate: true, salesDeliveryOtpIssued: true, type: 'b2b' };
+    const canViewSalesOrders = req.admin && !['sales', 'cash_collector'].includes(req.admin.role) && req.portal !== 'B2C';
     if (req.portal === 'B2B' || req.portal === 'B2C') {
       const { User: UserModel } = getModels(req);
       const userFilter = { role: req.portal.toLowerCase() };
       const users = await UserModel.find(userFilter).select('_id');
       const userIds = users.map(u => u._id);
-      orderFilter.userId = { $in: userIds };
+      regularOrders.userId = { $in: userIds };
     }
+    const orderFilter = canViewSalesOrders ? { $or: [regularOrders, salesOrders] } : regularOrders;
 
     if (!req.locationId) {
       const { aggregateGET } = require('../utils/aggregator');
       const orders = await aggregateGET('Order', req, orderFilter, ['userId', 'driverId', 'returnDriverId', 'cashPersonId', 'items.productId', 'items.seller.sellerId'], '', { createdAt: -1 });
+      if (canViewSalesOrders) {
+        const defaultSales = await Order.find(salesOrders)
+          .populate('userId', 'name email role phone businessName')
+          .populate('driverId returnDriverId', 'name phone vehicleNo vehicleDetails')
+          .populate('cashPersonId', 'name phone')
+          .populate('items.productId', 'name image imageUrl')
+          .populate('items.seller.sellerId', 'name businessName storeName companyName')
+          .lean();
+        const listed = new Set(orders.map(order => String(order._id)));
+        orders.push(...defaultSales.filter(order => !listed.has(String(order._id))));
+        orders.sort((a, b) => b.createdAt - a.createdAt);
+      }
       res.json(orders);
     } else {
       const { Order: OrderModel } = getModels(req);
@@ -1103,15 +1121,15 @@ router.get('/admin/pickups', protect, async (req, res) => {
       return res.status(403).json({ message: '403 Forbidden: Admin authorization required' });
     }
 
-    let orderFilter = {
-      placedBySalesAssociate: { $ne: true },
-      salesAssociateId: null
-    };
+    const regularOrders = { placedBySalesAssociate: { $ne: true }, salesAssociateId: null };
     if (req.portal === 'B2B' || req.portal === 'B2C') {
       const { User: UserModel } = getModels(req);
       const users = await UserModel.find({ role: req.portal.toLowerCase() }).select('_id');
-      orderFilter.userId = { $in: users.map(u => u._id) };
+      regularOrders.userId = { $in: users.map(u => u._id) };
     }
+    const orderFilter = req.admin && !['sales', 'cash_collector'].includes(req.admin.role) && req.portal !== 'B2C'
+      ? { $or: [regularOrders, { placedBySalesAssociate: true, salesDeliveryOtpIssued: true, type: 'b2b' }] }
+      : regularOrders;
 
     let orders = [];
     if (!req.locationId) {
@@ -1632,8 +1650,10 @@ router.put('/:id/ship', protect, async (req, res) => {
           }
         });
       }
-      const otp = prepareOrderDeliveryOtp(order);
-      await dispatchDeliveryOtpNotification({ order, otp, user: order.userId });
+      if (!order.salesDeliveryOtpIssued) {
+        const otp = prepareOrderDeliveryOtp(order);
+        await dispatchDeliveryOtpNotification({ order, otp, user: order.userId });
+      }
     }
     await order.save();
     if (order.driverId && order.driverId.toString() !== previousDriverId) {
@@ -2237,6 +2257,9 @@ router.post('/:id/delivery-otp', protect, async (req, res) => {
     }
 
     // Generate 6-digit OTP
+    if (order.salesDeliveryOtpIssued) {
+      return res.status(409).json({ message: 'Use the delivery OTP given to the customer when the Sales order was placed.' });
+    }
     const newOtp = prepareOrderDeliveryOtp(order);
     await order.save();
 
@@ -2276,6 +2299,9 @@ router.post('/:id/resend-delivery-otp', protect, async (req, res) => {
     }
 
     // Check resend limits & cooldown
+    if (order.salesDeliveryOtpIssued) {
+      return res.status(409).json({ message: 'Use the delivery OTP given to the customer when the Sales order was placed.' });
+    }
     const check = canResendDeliveryOtp(order);
     if (!check.allowed) {
       return res.status(429).json({ message: check.message, retryAfterSeconds: check.retryAfterSeconds });
@@ -2309,7 +2335,7 @@ router.post('/:id/verify-delivery-otp', protect, async (req, res) => {
   try {
     const { otp, paymentStatus, isCash } = req.body;
     const { Order: OrderModel, Driver: DriverModel, CashCollector: CashCollectorModel } = getModels(req);
-    const order = await OrderModel.findById(req.params.id).populate('userId', 'name email role phone');
+    const order = await OrderModel.findById(req.params.id).select('+salesDeliveryOtpHash').populate('userId', 'name email role phone');
     if (!order) {
       return res.status(404).json({ message: 'Order not found' });
     }
@@ -2332,7 +2358,18 @@ router.post('/:id/verify-delivery-otp', protect, async (req, res) => {
     }
 
     // Perform secure OTP verification
-    const verifyResult = verifyOrderDeliveryOtp(order, otp);
+    let salesOtpMatches = null;
+    if (order.salesDeliveryOtpIssued) {
+      if (!isDriver && (!req.admin || ['sales', 'cash_collector'].includes(req.admin.role))) {
+        return res.status(403).json({ message: 'Only the assigned driver or an admin can verify this Sales delivery' });
+      }
+      if (!['Out for Delivery', 'Shipped'].includes(order.orderStatus) || !order.salesDeliveryOtpHash) {
+        return res.status(400).json({ message: 'There is no active Sales delivery OTP for this order at this stage.' });
+      }
+      const code = String(otp).trim();
+      salesOtpMatches = /^\d{6}$/.test(code) && await bcrypt.compare(code, order.salesDeliveryOtpHash);
+    }
+    const verifyResult = verifyOrderDeliveryOtp(order, otp, salesOtpMatches);
     if (!verifyResult.success) {
       await order.save(); // Persist attempt counter
       return res.status(400).json({
@@ -2343,6 +2380,7 @@ router.post('/:id/verify-delivery-otp', protect, async (req, res) => {
     }
 
     // Handle multi-seller pickups status sync
+    if (order.salesDeliveryOtpIssued) order.salesDeliveryOtpHash = undefined;
     if (order.sellerPickups && order.sellerPickups.length > 0) {
       order.sellerPickups.forEach(sp => {
         sp.status = 'Delivered';

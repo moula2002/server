@@ -404,8 +404,10 @@ router.get('/orders', protect, async (req, res) => {
     }
 
     const orders = await OrderModel.find({
-      placedBySalesAssociate: { $ne: true },
-      salesAssociateId: null,
+      $and: [{ $or: [
+        { placedBySalesAssociate: { $ne: true }, salesAssociateId: null },
+        { placedBySalesAssociate: true, salesDeliveryOtpIssued: true, type: 'b2b' }
+      ] }],
       $or: orConditions
     })
       .populate('userId', 'name email phone') // Populate customer info
@@ -613,8 +615,10 @@ router.get('/pickups', protect, async (req, res) => {
 
     // Include orders linked directly to this seller as well as older product-only records.
     const orders = await OrderModel.find({
-      placedBySalesAssociate: { $ne: true },
-      salesAssociateId: null,
+      $and: [{ $or: [
+        { placedBySalesAssociate: { $ne: true }, salesAssociateId: null },
+        { placedBySalesAssociate: true, salesDeliveryOtpIssued: true, type: 'b2b' }
+      ] }],
       orderStatus: {
         $in: ['Pending', 'Packed', 'Confirmed', 'Accepted', 'Processing', 'Assigned', 'Out for Delivery', 'Picked Up', 'Shipped', 'Delivered', 'Partially Returned', 'Returned']
       },
