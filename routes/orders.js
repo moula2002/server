@@ -35,20 +35,50 @@ const { recordSellerHistoryEvent } = require('../utils/sellerHistory');
 // Helper to get models from req with fallback to global imports
 
 // Helper to automatically assign sequential invoice and order reference numbers
+const INVOICE_START_NUMBER = 1027;
+
+const extractSnbNumber = (value) => {
+  if (!value) return 0;
+  const match = String(value).trim().match(/^SNB-(\d+)/i);
+  return match ? parseInt(match[1], 10) : 0;
+};
+
 const assignInvoiceDetails = async (OrderModel) => {
   try {
-    const lastSeqOrder = await OrderModel.findOne({ invoiceSequence: { $exists: true, $ne: null } })
-      .sort({ invoiceSequence: -1 })
-      .select('invoiceSequence');
+    const [lastSeqOrder, existingSnbOrders] = await Promise.all([
+      OrderModel.findOne({ invoiceSequence: { $exists: true, $ne: null } })
+        .sort({ invoiceSequence: -1 })
+        .select('invoiceSequence'),
+      OrderModel.find({
+        $or: [
+          { invoiceNumber: /^SNB-\d+/i },
+          { orderRef: /^SNB-\d+/i }
+        ]
+      }).select('invoiceNumber orderRef').lean()
+    ]);
+
     const nextSeq = (lastSeqOrder && typeof lastSeqOrder.invoiceSequence === 'number')
       ? lastSeqOrder.invoiceSequence + 1
       : (await OrderModel.countDocuments() + 1);
-    const orderRef = `SNB-${700 + nextSeq}`;
+
+    let maxExistingNum = 0;
+    for (const ord of existingSnbOrders) {
+      const invNum = extractSnbNumber(ord.invoiceNumber);
+      const refNum = extractSnbNumber(ord.orderRef);
+      if (invNum > maxExistingNum) maxExistingNum = invNum;
+      if (refNum > maxExistingNum) maxExistingNum = refNum;
+    }
+
+    const nextNumber = maxExistingNum >= INVOICE_START_NUMBER
+      ? maxExistingNum + 1
+      : INVOICE_START_NUMBER;
+    const orderRef = `SNB-${nextNumber}`;
     const invoiceNumber = orderRef;
     return { invoiceSequence: nextSeq, orderRef, invoiceNumber };
   } catch (err) {
     const fallbackSeq = 1;
-    return { invoiceSequence: fallbackSeq, orderRef: `SNB-${700 + fallbackSeq}`, invoiceNumber: `SNB-${700 + fallbackSeq}` };
+    const fallbackCode = `SNB-${INVOICE_START_NUMBER}`;
+    return { invoiceSequence: fallbackSeq, orderRef: fallbackCode, invoiceNumber: fallbackCode };
   }
 };
 
@@ -1039,7 +1069,7 @@ router.get('/admin/all', protect, async (req, res) => {
     } else {
       const { Order: OrderModel } = getModels(req);
       const orders = await OrderModel.find(orderFilter)
-        .populate('userId', 'name email role bankDetails phone businessName companyName')
+        .populate('userId', 'name email role bankDetails phone businessName companyName gstNumber')
         .populate('driverId', 'name phone vehicleNo vehicleDetails')
         .populate('returnDriverId', 'name phone vehicleNo vehicleDetails')
         .populate('cashPersonId', 'name phone')
