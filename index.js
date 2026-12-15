@@ -83,6 +83,7 @@ app.use('/api/b2b-delivery-address', require('./routes/b2bDeliveryAddress'));
 app.use('/api/categories', require('./routes/categories'));
 app.use('/api/products', require('./routes/products'));
 app.use('/api/drivers', require('./routes/drivers'));
+app.use('/api/attendance', require('./routes/attendance').router);
 app.use('/api/upload', require('./routes/uploads'));
 app.use('/api/orders', require('./routes/orders'));
 app.use('/api/subcategories', require('./routes/subcategories'));
