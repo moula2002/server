@@ -86,6 +86,7 @@ app.use('/api/drivers', require('./routes/drivers'));
 app.use('/api/attendance', require('./routes/attendance').router);
 app.use('/api/upload', require('./routes/uploads'));
 app.use('/api/orders', require('./routes/orders'));
+app.use('/api/delivery-charges', require('./routes/deliveryCharges'));
 app.use('/api/subcategories', require('./routes/subcategories'));
 app.use('/api/reviews', require('./routes/reviews'));
 app.use('/api/deliveries', require('./routes/deliveries'));

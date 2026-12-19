@@ -4,6 +4,8 @@ const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
 const { encryptSalesDeliveryOtp } = require('../utils/salesDeliveryOtp');
 const { resolveShippingAddress } = require('../utils/b2bDeliveryAddress');
+const { priceOrder } = require('../utils/deliveryPricing');
+const jwt = require('jsonwebtoken');
 const { protect } = require('../middleware/auth');
 const sendEmail = require('../utils/email');
 
@@ -539,7 +541,7 @@ const handleCreateOrder = async (req, res, options = {}) => {
     let shippingAddress = req.body.shippingAddress;
     const paymentMethod = req.body.paymentMethod || (options.forceSalesOrder ? 'COD' : undefined);
 
-    if (!items || items.length === 0) {
+    if (!Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ message: 'No order items' });
     }
 
@@ -587,7 +589,7 @@ const handleCreateOrder = async (req, res, options = {}) => {
     }
 
     // Early deduplication check: prevent accidental double-submission within 5 seconds
-    const recentDuplicate = await OrderModel.findOne({
+    const recentDuplicate = !options.quoteOnly && await OrderModel.findOne({
       userId: targetUserId,
       ...(isSalesOrder ? { salesAssociateId } : {}),
       orderStatus: 'Pending',
@@ -615,6 +617,7 @@ const handleCreateOrder = async (req, res, options = {}) => {
     // Validate product existence, quantity, stock, and seller maximum order quantity (MOQ)
     // Also track combined quantity per product across variants or duplicate entries
     const combinedProductQuantities = {};
+    const validatedProducts = new Map();
     for (const item of items) {
       const rawPid = item.productId || item.product || item.id || item._id;
       const pId = (rawPid && typeof rawPid === 'object' && rawPid._id) ? rawPid._id.toString() : rawPid?.toString();
@@ -634,6 +637,7 @@ const handleCreateOrder = async (req, res, options = {}) => {
       if (!productData) {
         return res.status(404).json({ message: `Product not found: ${item.name || pId}` });
       }
+      validatedProducts.set(pId, productData);
 
       // Enforce positive integer quantity
       const qty = parseInt(item.quantity, 10);
@@ -696,7 +700,7 @@ const handleCreateOrder = async (req, res, options = {}) => {
       let rawBasePriceObj = null;
       let enrichedProduct = null;
 
-      const productData = await ProductModel.findById(pId);
+      const productData = validatedProducts.get(pId);
       if (productData) {
         gstPercent = productData.gstPercent || 0;
         // Apply commission price inflation dynamically
@@ -768,7 +772,7 @@ const handleCreateOrder = async (req, res, options = {}) => {
         }
 
         const effectiveSellerId = productData.sellerId || productData.seller;
-        if (effectiveSellerId) {
+        if (effectiveSellerId && !options.quoteOnly) {
           const seller = await SellerModel.findById(effectiveSellerId);
           if (seller) {
             sellerInfo = {
@@ -786,8 +790,11 @@ const handleCreateOrder = async (req, res, options = {}) => {
 
       const itemPackagingType = rawBasePriceObj?.packagingType || productData?.packagingType || productData?.unit || 'BAG';
       const itemMeasurementBasis = rawBasePriceObj?.measurementBasis || rawBasePriceObj?.measurementUnit || productData?.measurementBasis || productData?.measurementUnit || 'KG';
+      const packageSize = targetUserRole === 'b2b'
+        ? rawBasePriceObj?.packetSize || rawBasePriceObj?.sizeName || productData?.unitSize
+        : targetSize || productData?.unitSize || item.unitSize;
       const itemUnitSize = extractUnitSize(
-        rawBasePriceObj?.unitSize || rawBasePriceObj?.sizeValue || targetSize || productData?.unitSize || item.unitSize,
+        rawBasePriceObj?.unitSize || rawBasePriceObj?.sizeValue || packageSize,
         1
       );
       const itemPriceBasis = rawBasePriceObj?.priceBasis || productData?.priceBasis || (rawBasePriceObj?.isPackagePrice ? 'per_package' : 'per_unit');
@@ -912,6 +919,37 @@ const handleCreateOrder = async (req, res, options = {}) => {
     }
     // --- End Minimum Bill Check ---
 
+    const pricing = await priceOrder(targetUserRole, shippingAddress, calculatedTotal);
+    if (targetUserRole === 'b2b' && !isSalesOrder) {
+      const customer = String(targetUserId);
+      const destination = JSON.stringify([shippingAddress.address, shippingAddress.city, shippingAddress.state, shippingAddress.pincode]);
+      if (options.quoteOnly) {
+        // Keep the approved fee stable while the customer is in Razorpay.
+        const quoteToken = jwt.sign({
+          customer, destination, subtotal: pricing.subtotal, deliveryCharge: pricing.deliveryCharge
+        }, process.env.JWT_SECRET, { audience: 'delivery-quote', expiresIn: '15m' });
+        res.set('Cache-Control', 'no-store');
+        return res.json({ ...pricing, quoteToken });
+      }
+      if (paymentMethod === 'Razorpay' && req.body.quoteToken) {
+        let quote;
+        try {
+          quote = jwt.verify(req.body.quoteToken, process.env.JWT_SECRET, { audience: 'delivery-quote' });
+        } catch {
+          return res.status(409).json({ message: 'Delivery quote expired. Review checkout again.' });
+        }
+        if (quote.customer !== customer || quote.destination !== destination || quote.subtotal !== pricing.subtotal) {
+          return res.status(409).json({ message: 'The delivery address or cart value changed during payment.' });
+        }
+        pricing.deliveryCharge = quote.deliveryCharge;
+        pricing.totalAmount = round2(pricing.subtotal + quote.deliveryCharge);
+      }
+      if (totalAmount !== pricing.totalAmount ||
+          (req.body.deliveryCharge !== undefined && req.body.deliveryCharge !== pricing.deliveryCharge)) {
+        return res.status(409).json({ message: 'The payable amount changed. Review checkout before ordering.' });
+      }
+    }
+
     // Generate pickup OTPs for all seller orders.
     const globalPickupOtp = generateOTP(6);
     const uniqueSellerIds = [...new Set(enrichedItems.filter(i => i.seller?.sellerId).map(i => i.seller.sellerId.toString()))];
@@ -952,7 +990,6 @@ const handleCreateOrder = async (req, res, options = {}) => {
       }
     }
 
-    const calculatedTotalRounded = round2(calculatedTotal);
     const calculatedTotalWithoutCommissionsRounded = round2(calculatedTotalWithoutCommissions);
     const totalCommissionCollectedRounded = round2(totalCommissionCollected);
     const totalGstCollectedRounded = round2(totalGstCollected);
@@ -966,7 +1003,8 @@ const handleCreateOrder = async (req, res, options = {}) => {
       userId: targetUserId,
       type: targetUserRole === 'b2b' ? 'b2b' : 'b2c',
       items: enrichedItems,
-      totalAmount: calculatedTotalRounded, // Use server-calculated total for security
+      totalAmount: pricing.totalAmount,
+      deliveryCharge: pricing.deliveryCharge,
       totalAmountWithoutCommissions: calculatedTotalWithoutCommissionsRounded,
       totalCommissionAmount: totalCommissionCollectedRounded,
       totalGstAmount: totalGstCollectedRounded,
@@ -1018,6 +1056,10 @@ const handleCreateOrder = async (req, res, options = {}) => {
   }
 };
 
+router.post('/delivery-quote', protect, (req, res) => {
+  if (req.user.role !== 'b2b') return res.status(403).json({ message: 'B2B customer account required.' });
+  return handleCreateOrder(req, res, { quoteOnly: true });
+});
 router.post('/', protect, (req, res) => handleCreateOrder(req, res));
 
 // @route   GET /api/orders/myorders
@@ -1044,6 +1086,7 @@ router.get('/myorders', protect, async (req, res) => {
 
     const responseOrders = orders.map(ord => {
       const obj = ord.toObject ? ord.toObject() : { ...ord };
+      obj.deliveryCharge = obj.deliveryCharge ?? 0;
       obj.deliveryOtp = obj.deliveryOtp ?? null;
       obj.returnCustomerOtp = obj.returnCustomerOtp ?? null;
       obj.returnCustomerOtpExpiresAt = obj.returnCustomerOtpExpiresAt ?? null;
@@ -2533,6 +2576,7 @@ router.get('/:id/track', protect, async (req, res) => {
       paymentMethod: order.paymentMethod,
       paymentStatus: order.paymentStatus,
       totalAmount: order.totalAmount,
+      deliveryCharge: order.deliveryCharge ?? 0,
       shippingAddress: order.shippingAddress,
       deliveryOtp: order.orderStatus === 'Out for Delivery' ? order.deliveryOtp : null,
       deliveryOtpExpiresAt: order.orderStatus === 'Out for Delivery' ? order.deliveryOtpExpiresAt : null,
@@ -2855,7 +2899,7 @@ router.post('/admin/create', protect, async (req, res) => {
       pickupCode: isMultiSeller ? generateOTP(6) : globalPickupOtp
     }));
 
-    const calculatedTotalRounded = round2(calculatedTotal);
+    const pricing = await priceOrder(targetUser.role, shippingAddress, calculatedTotal);
     const calculatedTotalWithoutCommissionsRounded = round2(calculatedTotalWithoutCommissions);
     const totalCommissionCollectedRounded = round2(totalCommissionCollected);
     const totalGstCollectedRounded = round2(totalGstCollected);
@@ -2869,7 +2913,8 @@ router.post('/admin/create', protect, async (req, res) => {
       userId,
       type: targetUser.role === 'b2b' ? 'b2b' : 'b2c',
       items: enrichedItems,
-      totalAmount: calculatedTotalRounded,
+      totalAmount: pricing.totalAmount,
+      deliveryCharge: pricing.deliveryCharge,
       totalAmountWithoutCommissions: calculatedTotalWithoutCommissionsRounded,
       totalCommissionAmount: totalCommissionCollectedRounded,
       totalGstAmount: totalGstCollectedRounded,
@@ -3156,7 +3201,7 @@ router.put('/admin/:id/items', protect, async (req, res) => {
       }));
 
       order.items = enrichedItems;
-      order.totalAmount = round2(calculatedTotal);
+      order.totalAmount = round2(calculatedTotal + (order.deliveryCharge ?? 0));
       order.totalAmountWithoutCommissions = round2(calculatedTotalWithoutCommissions);
       order.totalCommissionAmount = round2(totalCommissionCollected);
       order.totalGstAmount = round2(totalGstCollected);
