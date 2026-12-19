@@ -111,6 +111,7 @@ const orderSchema = new mongoose.Schema({
     refundAccountNumber: { type: String, default: null },
     refundIfscCode: { type: String, default: null }
   }],
+  deliveryCharge: { type: Number, min: 0, default: 0, immutable: true },
   totalAmount: {
     type: Number,
     required: true
