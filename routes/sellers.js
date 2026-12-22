@@ -927,6 +927,10 @@ router.put('/:id', protect, async (req, res) => {
     if (businessAddress !== undefined) sellerUpdateFields.businessAddress = businessAddress;
     if (gstNumber !== undefined) sellerUpdateFields.gstNumber = gstNumber;
     if (panNumber !== undefined) sellerUpdateFields.panNumber = panNumber;
+    if (branchName !== undefined) sellerUpdateFields.branchName = String(branchName).trim();
+    if (accountHolderName !== undefined) sellerUpdateFields.accountHolderName = String(accountHolderName).trim();
+    if (accountNumber !== undefined) sellerUpdateFields.accountNumber = String(accountNumber).trim();
+    if (ifscCode !== undefined) sellerUpdateFields.ifscCode = String(ifscCode).trim().toUpperCase();
     if (creditDays !== undefined) sellerUpdateFields.creditDays = Number(creditDays) || 0;
     if (status !== undefined) sellerUpdateFields.status = status;
     if (isVerified !== undefined) sellerUpdateFields.isVerified = isVerified;
