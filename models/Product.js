@@ -51,6 +51,7 @@ const productSchema = new mongoose.Schema({
   customPackagingUnits: [{ type: String }],
   customMeasurementUnits: [{ type: String }],
   imageUrl: { type: String },
+  images: [{ type: String }],
   sellerId: { type: mongoose.Schema.Types.ObjectId, ref: 'Seller' },
   sellerName: { type: String, default: 'Zudo Official' },
   stock: { type: Number, default: 0 },

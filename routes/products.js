@@ -722,7 +722,7 @@ router.delete('/custom-units', async (req, res) => {
 
 // @route   POST /api/products
 // @desc    Create a single product with image and/or pdf upload
-router.post('/', protect, upload.fields([{ name: 'image', maxCount: 1 }, { name: 'pdf', maxCount: 1 }]), async (req, res) => {
+router.post('/', protect, upload.fields([{ name: 'image', maxCount: 3 }, { name: 'images', maxCount: 3 }, { name: 'pdf', maxCount: 1 }]), async (req, res) => {
   try {
     const { name, categoryId, subCategoryId, price, b2bPrice, moq, maxOrderQuantity, unit, sellerId, stock, description, gstPercent } = req.body;
     let parsedPriceTiers = [];
@@ -747,10 +747,19 @@ router.post('/', protect, upload.fields([{ name: 'image', maxCount: 1 }, { name:
     }
 
     const productionDomain = process.env.PRODUCTION_DOMAIN || 'https://snbtradingco.in';
-    let imageUrl = req.body.imageUrl || '';
-    if (req.files && req.files['image']) {
-      imageUrl = `${productionDomain}/uploads/${req.files['image'][0].filename}`;
+    const uploadedImageFiles = [
+      ...(req.files?.['images'] || []),
+      ...(req.files?.['image'] || [])
+    ];
+    if (uploadedImageFiles.length > 3) {
+      return res.status(400).json({ message: 'Maximum 3 product images are allowed' });
     }
+    const uploadedImages = uploadedImageFiles.map(file => `${productionDomain}/uploads/${file.filename}`);
+    let imageUrl = req.body.imageUrl || '';
+    if (uploadedImages.length > 0) {
+      imageUrl = uploadedImages[0];
+    }
+    const images = uploadedImages.length > 0 ? uploadedImages : (imageUrl ? [imageUrl] : []);
 
     let pdfUrl = req.body.pdfUrl || '';
     if (req.files && req.files['pdf']) {
@@ -886,6 +895,7 @@ router.post('/', protect, upload.fields([{ name: 'image', maxCount: 1 }, { name:
       stockStatus: req.body.stockStatus || 'Available',
       description,
       imageUrl,
+      images,
       pdfUrl,
       rating: 0,
       variants: [],
