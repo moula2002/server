@@ -881,6 +881,9 @@ router.post('/', protect, upload.fields([{ name: 'image', maxCount: 3 }, { name:
       stockTotalAmount: pricingPayload.stockTotalAmount,
       isGstInclusive: pricingPayload.isGstInclusive,
       unitCustomerPrice: pricingPayload.unitCustomerPrice,
+      mrp: (req.body.mrp !== undefined && req.body.mrp !== null && req.body.mrp !== '' && Number.isFinite(Number(req.body.mrp)))
+        ? Number(req.body.mrp)
+        : null,
       gstPercent: gstPercent || 0,
       moq: parsedMoq,
       maxOrderQuantity: parsedMoq,
@@ -1550,6 +1553,11 @@ router.put('/:id', protect, async (req, res) => {
     }
     if (req.body.stock !== undefined) {
       updatedPayload.stock = parseInt(req.body.stock, 10) || 0;
+    }
+    if (req.body.mrp !== undefined) {
+      updatedPayload.mrp = (req.body.mrp !== null && req.body.mrp !== '' && Number.isFinite(Number(req.body.mrp)))
+        ? Number(req.body.mrp)
+        : null;
     }
     if (req.body.images !== undefined) {
       const incomingImages = Array.isArray(req.body.images)

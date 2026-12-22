@@ -24,6 +24,7 @@ const productSchema = new mongoose.Schema({
   stockTotalAmount: { type: Number, default: 0 },
   isGstInclusive: { type: Boolean, default: false },
   unitCustomerPrice: { type: Number },
+  mrp: { type: Number, default: null },
   gstPercent: { type: Number, default: 0 },
   moq: { type: Number, default: 1 },
   maxOrderQuantity: { type: Number, default: null },
