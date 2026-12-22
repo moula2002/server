@@ -272,8 +272,10 @@ router.put('/profile', protect, async (req, res) => {
     user.tradeLicenseDoc = req.body.tradeLicenseDoc || user.tradeLicenseDoc;
     user.rmcAmpcDoc = req.body.rmcAmpcDoc || user.rmcAmpcDoc;
     user.foodLicenseDoc = req.body.foodLicenseDoc || user.foodLicenseDoc;
-    user.qrCodeDoc = req.body.qrCodeDoc || user.qrCodeDoc;
-    user.qrOption = req.body.qrOption || user.qrOption;
+    user.branchName = req.body.branchName ?? user.branchName;
+    user.accountHolderName = req.body.accountHolderName ?? user.accountHolderName;
+    user.accountNumber = req.body.accountNumber ?? user.accountNumber;
+    user.ifscCode = req.body.ifscCode ? String(req.body.ifscCode).toUpperCase() : user.ifscCode;
     
     // Mark profile as complete
     user.isProfileComplete = true;
