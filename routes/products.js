@@ -724,7 +724,7 @@ router.delete('/custom-units', async (req, res) => {
 // @desc    Create a single product with image and/or pdf upload
 router.post('/', protect, upload.fields([{ name: 'image', maxCount: 3 }, { name: 'images', maxCount: 3 }, { name: 'pdf', maxCount: 1 }]), async (req, res) => {
   try {
-    const { name, categoryId, subCategoryId, price, b2bPrice, moq, maxOrderQuantity, unit, sellerId, stock, description, gstPercent } = req.body;
+    const { name, categoryId, subCategoryId, price, b2bPrice, moq, minOrderQuantity, maxOrderQuantity, unit, sellerId, stock, description, gstPercent } = req.body;
     let parsedPriceTiers = [];
     let parsedB2b = [];
     let parsedB2c = [];
@@ -734,6 +734,15 @@ router.post('/', protect, upload.fields([{ name: 'image', maxCount: 3 }, { name:
       if (req.body.b2c) parsedB2c = typeof req.body.b2c === 'string' ? JSON.parse(req.body.b2c) : req.body.b2c;
     } catch (e) {
       console.error("Failed to parse priceTiers, b2b, or b2c", e);
+    }
+
+    // Validate and resolve Minimum Order Quantity (minOrderQuantity)
+    let parsedMinOrderQuantity = 1;
+    if (minOrderQuantity !== undefined && minOrderQuantity !== null && minOrderQuantity !== '') {
+      parsedMinOrderQuantity = parseInt(minOrderQuantity, 10);
+      if (isNaN(parsedMinOrderQuantity) || parsedMinOrderQuantity < 1) {
+        return res.status(400).json({ message: 'Minimum order quantity must be an integer greater than 0' });
+      }
     }
 
     // Validate and resolve Maximum Order Quantity (moq / maxOrderQuantity)
@@ -886,6 +895,7 @@ router.post('/', protect, upload.fields([{ name: 'image', maxCount: 3 }, { name:
         : null,
       gstPercent: gstPercent || 0,
       moq: parsedMoq,
+      minOrderQuantity: parsedMinOrderQuantity,
       maxOrderQuantity: parsedMoq,
       unit: cleanUnit,
       unitSize: pricingPayload.unitSize || req.body.unitSize || 1,
@@ -1469,6 +1479,15 @@ router.put('/:id', protect, async (req, res) => {
         combined.push(req.body.unit);
       }
       req.body.customUnits = Array.from(new Set(combined));
+    }
+
+    // Validate minOrderQuantity if provided
+    if (req.body.minOrderQuantity !== undefined && req.body.minOrderQuantity !== null && req.body.minOrderQuantity !== '') {
+      const parsedMin = parseInt(req.body.minOrderQuantity, 10);
+      if (isNaN(parsedMin) || parsedMin < 1) {
+        return res.status(400).json({ message: 'Minimum order quantity must be an integer greater than 0' });
+      }
+      req.body.minOrderQuantity = parsedMin;
     }
 
     // Validate moq / maxOrderQuantity if provided
