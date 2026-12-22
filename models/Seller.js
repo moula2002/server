@@ -19,8 +19,10 @@ const sellerSchema = new mongoose.Schema({
   tradeLicenseDoc: { type: String },
   rmcAmpcDoc: { type: String },
   foodLicenseDoc: { type: String },
-  qrCodeDoc: { type: String },
-  qrOption: { type: String },
+  branchName: { type: String },
+  accountHolderName: { type: String },
+  accountNumber: { type: String },
+  ifscCode: { type: String },
   status: { 
     type: String, 
     enum: ['pending', 'approved', 'rejected'], 
