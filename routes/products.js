@@ -1551,6 +1551,16 @@ router.put('/:id', protect, async (req, res) => {
     if (req.body.stock !== undefined) {
       updatedPayload.stock = parseInt(req.body.stock, 10) || 0;
     }
+    if (req.body.images !== undefined) {
+      const incomingImages = Array.isArray(req.body.images)
+        ? req.body.images.map(u => String(u || '').trim()).filter(Boolean)
+        : [];
+      if (incomingImages.length > 3) {
+        return res.status(400).json({ message: 'Maximum 3 product images are allowed' });
+      }
+      updatedPayload.images = incomingImages;
+      updatedPayload.imageUrl = incomingImages[0] || req.body.imageUrl || '';
+    }
     const product = await targetProductModel.findByIdAndUpdate(id, updatedPayload, { returnDocument: 'after' });
     if (!product) return res.status(404).json({ message: 'Product not found' });
 
