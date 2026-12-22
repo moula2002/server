@@ -27,6 +27,7 @@ const productSchema = new mongoose.Schema({
   mrp: { type: Number, default: null },
   gstPercent: { type: Number, default: 0 },
   moq: { type: Number, default: 1 },
+  minOrderQuantity: { type: Number, default: 1 },
   maxOrderQuantity: { type: Number, default: null },
   unit: { type: String, required: true },
   packagingType: { type: String, default: 'BAG' },
