@@ -282,10 +282,19 @@ router.put('/profile', protect, async (req, res) => {
     user.tradeLicenseDoc = req.body.tradeLicenseDoc || user.tradeLicenseDoc;
     user.rmcAmpcDoc = req.body.rmcAmpcDoc || user.rmcAmpcDoc;
     user.foodLicenseDoc = req.body.foodLicenseDoc || user.foodLicenseDoc;
-    user.branchName = req.body.branchName ?? user.branchName;
-    user.accountHolderName = req.body.accountHolderName ?? user.accountHolderName;
-    user.accountNumber = req.body.accountNumber ?? user.accountNumber;
-    user.ifscCode = req.body.ifscCode ? String(req.body.ifscCode).toUpperCase() : user.ifscCode;
+    const branchName = String(req.body.branchName ?? user.branchName ?? '').trim();
+    const accountHolderName = String(req.body.accountHolderName ?? user.accountHolderName ?? '').trim();
+    const accountNumber = String(req.body.accountNumber ?? user.accountNumber ?? '').trim();
+    const ifscCode = String(req.body.ifscCode ?? user.ifscCode ?? '').trim().toUpperCase();
+
+    if (!branchName || !accountHolderName || !accountNumber || !ifscCode) {
+      return res.status(400).json({ message: 'Bank details (Branch Name, Account Holder Name, Account No, and IFSC Code) are required.' });
+    }
+
+    user.branchName = branchName;
+    user.accountHolderName = accountHolderName;
+    user.accountNumber = accountNumber;
+    user.ifscCode = ifscCode;
     
     // Mark profile as complete
     user.isProfileComplete = true;
