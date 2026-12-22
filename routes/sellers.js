@@ -795,7 +795,8 @@ router.put('/:id', protect, async (req, res) => {
   }
   const { 
     name, email, phone, password, businessName, businessAddress, 
-    gstNumber, panNumber, creditDays, status, isVerified, b2b, b2c,
+    gstNumber, panNumber, branchName, accountHolderName, accountNumber, ifscCode,
+    creditDays, status, isVerified, b2b, b2c,
     isProductVisible, pickupLocation
   } = req.body;
 
@@ -872,6 +873,10 @@ router.put('/:id', protect, async (req, res) => {
     if (confirmedPickupLocation) seller.pickupLocation = confirmedPickupLocation;
     if (gstNumber !== undefined) seller.gstNumber = gstNumber;
     if (panNumber !== undefined) seller.panNumber = panNumber;
+    if (branchName !== undefined) seller.branchName = String(branchName).trim();
+    if (accountHolderName !== undefined) seller.accountHolderName = String(accountHolderName).trim();
+    if (accountNumber !== undefined) seller.accountNumber = String(accountNumber).trim();
+    if (ifscCode !== undefined) seller.ifscCode = String(ifscCode).trim().toUpperCase();
     if (creditDays !== undefined) seller.creditDays = Number(creditDays) || 0;
     if (status !== undefined) seller.status = status;
     if (isVerified !== undefined) seller.isVerified = isVerified;
