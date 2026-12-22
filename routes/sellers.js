@@ -8,6 +8,12 @@ const Seller = require('../models/Seller');
 const Product = require('../models/Product');
 const Order = require('../models/Order');
 
+const hasPickupCoordinates = (location) => {
+  const { lat, lng } = location || {};
+  return Number.isFinite(lat) && Number.isFinite(lng)
+    && Math.abs(lat) <= 90 && Math.abs(lng) <= 180;
+};
+
 // Helper to get models from req with fallback to global imports
 const getModels = (req) => {
   return {
@@ -251,6 +257,8 @@ router.put('/profile', protect, async (req, res) => {
       return res.status(403).json({ message: 'Seller profile details are locked and cannot be edited directly. Please contact admin to request changes.' });
     }
 
+    user.$where = { isVerified: { $ne: true }, isProfileComplete: { $ne: true } };
+
     // Update fields
     user.name = req.body.name || user.name;
     user.phone = req.body.phone || user.phone;
@@ -259,9 +267,11 @@ router.put('/profile', protect, async (req, res) => {
     user.gstNumber = req.body.gstNumber || user.gstNumber;
     user.panNumber = req.body.panNumber || user.panNumber;
     
-    // Pickup Location handling (if provided as part of savedAddresses or separate field)
-    if (req.body.pickupLocation) {
-        user.pickupLocation = req.body.pickupLocation;
+    // Onboarding can set the initial pin. A concurrent admin save takes precedence.
+    if (req.body.pickupLocation && !hasPickupCoordinates(user.pickupLocation)) {
+      user.$where['pickupLocation.lat'] = user.pickupLocation?.lat ?? null;
+      user.$where['pickupLocation.lng'] = user.pickupLocation?.lng ?? null;
+      user.pickupLocation = req.body.pickupLocation;
     }
 
     // Legal Documents
@@ -283,6 +293,9 @@ router.put('/profile', protect, async (req, res) => {
     const updatedUser = await user.save();
     res.json(updatedUser);
   } catch (error) {
+    if (error.name === 'DocumentNotFoundError' || error.name === 'VersionError') {
+      return res.status(409).json({ message: 'Seller profile changed while saving. Please retry.' });
+    }
     res.status(500).json({ message: error.message });
   }
 });
@@ -774,8 +787,26 @@ router.put('/:id', protect, async (req, res) => {
   const { 
     name, email, phone, password, businessName, businessAddress, 
     gstNumber, panNumber, creditDays, status, isVerified, b2b, b2c,
-    isProductVisible 
+    isProductVisible, pickupLocation
   } = req.body;
+
+  let confirmedPickupLocation;
+  if (pickupLocation !== undefined) {
+    const admin = req.admin;
+    const canManageSellers = admin && (
+      admin.role === 'super_admin' || admin.role === 'manager' || admin.permissions?.includes('manage_sellers')
+    );
+    if (!canManageSellers) {
+      return res.status(403).json({ message: 'You are not authorized to change seller pickup locations.' });
+    }
+
+    const address = typeof pickupLocation?.address === 'string' ? pickupLocation.address.trim() : '';
+    if (!address || !hasPickupCoordinates(pickupLocation)) {
+      return res.status(400).json({ message: 'A pickup address and valid latitude and longitude are required.' });
+    }
+    confirmedPickupLocation = { address, lat: pickupLocation.lat, lng: pickupLocation.lng };
+  }
+
   try {
     const mongoose = require('mongoose');
     const sellerIdStr = req.params.id;
@@ -792,7 +823,7 @@ router.put('/:id', protect, async (req, res) => {
       seller = await ScopedSeller.findById(sellerIdStr);
       if (seller) {
         PrimarySellerModel = ScopedSeller;
-        targetConn = req.db || mongoose.connection;
+        targetConn = ScopedSeller.db;
       }
     } catch (e) {}
 
@@ -829,6 +860,7 @@ router.put('/:id', protect, async (req, res) => {
       seller.storeName = businessName;
     }
     if (businessAddress !== undefined) seller.businessAddress = businessAddress;
+    if (confirmedPickupLocation) seller.pickupLocation = confirmedPickupLocation;
     if (gstNumber !== undefined) seller.gstNumber = gstNumber;
     if (panNumber !== undefined) seller.panNumber = panNumber;
     if (creditDays !== undefined) seller.creditDays = Number(creditDays) || 0;
@@ -891,10 +923,13 @@ router.put('/:id', protect, async (req, res) => {
     // Direct atomic updates across ALL cluster databases to guarantee 100% persistence
     for (const conn of allConns) {
       try {
-        if (Object.keys(sellerUpdateFields).length > 0) {
+        const fields = confirmedPickupLocation && conn.name !== targetConn?.name
+          ? { ...sellerUpdateFields, pickupLocation: confirmedPickupLocation }
+          : sellerUpdateFields;
+        if (Object.keys(fields).length > 0) {
           await conn.collection('sellers').updateMany(
             { $or: [{ _id: sellerIdStr }, ...(sellerObjId ? [{ _id: sellerObjId }] : [])] },
-            { $set: sellerUpdateFields }
+            { $set: fields }
           );
         }
 
@@ -928,6 +963,13 @@ router.put('/:id', protect, async (req, res) => {
         expected: isVis,
         actual: verifiedSeller.isProductVisible
       });
+    }
+
+    if (confirmedPickupLocation) {
+      const { address, lat, lng } = verifiedSeller.pickupLocation || {};
+      if (address !== confirmedPickupLocation.address || lat !== confirmedPickupLocation.lat || lng !== confirmedPickupLocation.lng) {
+        return res.status(500).json({ message: 'Database verification failed for the seller pickup location.' });
+      }
     }
 
     // Broadcast real-time change via Socket.io
