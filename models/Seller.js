@@ -32,6 +32,11 @@ const sellerSchema = new mongoose.Schema({
   locationId: { type: mongoose.Schema.Types.ObjectId, ref: 'Location', default: null },
   locationName: { type: String, default: null },
   dbName: { type: String, default: null },
+  assignedLocations: [{
+    locationId: { type: mongoose.Schema.Types.ObjectId, ref: 'Location' },
+    locationName: String,
+    dbName: String
+  }],
   pickupLocation: {
     address: String,
     lat: Number,
