@@ -106,18 +106,81 @@ router.get('/', protect, async (req, res) => {
   }
 });
 
+// Helper to resolve a Location document and target tenant DB info from central DB
+const resolveLocationTarget = async (locationInput) => {
+  if (!locationInput) return null;
+  const raw = String(locationInput).trim();
+  if (!raw || raw === 'global' || raw === 'null' || raw === 'undefined') return null;
+
+  const mongoose = require('mongoose');
+  const { getCentralConn } = require('../utils/db_manager');
+  const centralConn = await getCentralConn();
+  const CentralLocation = centralConn.models.Location || centralConn.model('Location', require('../models/Location').schema);
+
+  let locDoc = null;
+  if (mongoose.Types.ObjectId.isValid(raw) && raw.length === 24) {
+    locDoc = await CentralLocation.findById(raw).lean();
+  }
+  if (!locDoc) {
+    const normalized = raw.toLowerCase();
+    const allLocs = await CentralLocation.find().lean();
+    locDoc = allLocs.find((l) => {
+      const cityClean = String(l.city || '').trim().toLowerCase().replace(/\s+/g, '-');
+      const derivedDb = `zudo-${cityClean}`;
+      return (
+        String(l.dbName || '').trim().toLowerCase() === normalized ||
+        String(l.name || '').trim().toLowerCase() === normalized ||
+        String(l.city || '').trim().toLowerCase() === normalized ||
+        derivedDb === normalized
+      );
+    }) || null;
+  }
+
+  if (!locDoc) return null;
+  const cityClean = String(locDoc.city || '').trim().toLowerCase().replace(/\s+/g, '-');
+  let targetDbName = String(locDoc.dbName || (String(locDoc.name || '').toLowerCase().startsWith('zudo-') ? locDoc.name : `zudo-${cityClean}`)).trim().toLowerCase();
+  if (targetDbName === 'zudo-bangalore') targetDbName = 'zudo-bengaluru';
+
+  return {
+    locationDoc: locDoc,
+    locationId: locDoc._id.toString(),
+    locationName: locDoc.city,
+    dbName: targetDbName
+  };
+};
+
 // @route   POST /api/sellers
 // @desc    Create a new seller (Admin)
 router.post('/', protect, async (req, res) => {
-  const { name, email, password, b2b, b2c, creditDays, businessName, status, isVerified, locationId, isProductVisible } = req.body;
+  const { name, email, password, b2b, b2c, creditDays, businessName, status, isVerified, locationId, locationName, dbName, isProductVisible } = req.body;
   try {
-    const { Seller: SellerModel } = getModels(req);
-    const sellerExists = await SellerModel.findOne({ email });
+    const normalizedEmail = String(email || '').trim().toLowerCase();
+    if (!normalizedEmail) {
+      return res.status(400).json({ message: 'Valid email is required' });
+    }
+
+    const { connectDBByLocation } = require('../utils/db_manager');
+    const resolvedLoc = await resolveLocationTarget(locationId || dbName || req.locationId || req.dbName);
+
+    let SellerModel = getModels(req).Seller;
+    let targetLocationId = locationId || req.locationId || null;
+    let targetLocationName = locationName || null;
+    let targetDbName = dbName || req.dbName || null;
+
+    if (resolvedLoc) {
+      const tenantConn = await connectDBByLocation(resolvedLoc.locationId, resolvedLoc.dbName);
+      SellerModel = tenantConn.models.Seller || tenantConn.model('Seller', Seller.schema);
+      targetLocationId = resolvedLoc.locationId;
+      targetLocationName = resolvedLoc.locationName;
+      targetDbName = resolvedLoc.dbName;
+    }
+
+    const sellerExists = await SellerModel.findOne({ email: normalizedEmail });
     if (sellerExists) return res.status(400).json({ message: 'Seller already exists with this email' });
 
     const seller = await SellerModel.create({
       name,
-      email,
+      email: normalizedEmail,
       password,
       b2b,
       b2c,
@@ -126,10 +189,98 @@ router.post('/', protect, async (req, res) => {
       storeName: businessName,
       status,
       isVerified,
+      locationId: targetLocationId,
+      locationName: targetLocationName,
+      dbName: targetDbName,
       isProductVisible: isProductVisible !== undefined ? Boolean(isProductVisible) : true
     });
 
     res.status(201).json(seller);
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+});
+
+// @route   POST /api/sellers/resolve-locations
+// @desc    Resolve ONLY the assigned location(s) for a seller matching email + password
+// @access  Public (Seller Login pre-check)
+router.post('/resolve-locations', async (req, res) => {
+  const normalizedEmail = String(req.body?.email || '').trim().toLowerCase();
+  const rawPassword = String(req.body?.password || '');
+
+  if (!normalizedEmail || !rawPassword) {
+    return res.json({ verified: false, locations: [] });
+  }
+
+  try {
+    const { getCentralConn, connectDBByLocation } = require('../utils/db_manager');
+    const centralConn = await getCentralConn();
+    const CentralLocation = centralConn.models.Location || centralConn.model('Location', require('../models/Location').schema);
+    const activeLocations = await CentralLocation.find({ isActive: true }).lean();
+
+    const matchedMap = new Map();
+    const addMatchedLocation = (loc) => {
+      if (!loc || !loc._id) return;
+      const key = String(loc._id);
+      if (!matchedMap.has(key)) {
+        matchedMap.set(key, loc);
+      }
+    };
+
+    const matchLocationDoc = (sellerDoc, fallbackLoc = null) => {
+      const sellerLocId = sellerDoc?.locationId ? String(sellerDoc.locationId) : null;
+      const sellerDbName = sellerDoc?.dbName ? String(sellerDoc.dbName).trim().toLowerCase() : null;
+
+      if (sellerLocId || sellerDbName) {
+        const found = activeLocations.find((l) => {
+          const cityClean = String(l.city || '').trim().toLowerCase().replace(/\s+/g, '-');
+          const derivedDb = `zudo-${cityClean}`;
+          const lDb = String(l.dbName || derivedDb).trim().toLowerCase();
+          return (
+            (sellerLocId && String(l._id) === sellerLocId) ||
+            (sellerDbName && (lDb === sellerDbName || String(l.name || '').trim().toLowerCase() === sellerDbName))
+          );
+        });
+        if (found) return found;
+      }
+      return fallbackLoc;
+    };
+
+    // 1. Check each active tenant database
+    for (const loc of activeLocations) {
+      const locId = loc._id.toString();
+      const cityClean = String(loc.city || '').trim().toLowerCase().replace(/\s+/g, '-');
+      let dbName = String(loc.dbName || (String(loc.name || '').toLowerCase().startsWith('zudo-') ? loc.name : `zudo-${cityClean}`)).trim().toLowerCase();
+      if (dbName === 'zudo-bangalore') dbName = 'zudo-bengaluru';
+
+      try {
+        const tenantConn = await connectDBByLocation(locId, dbName);
+        const TenantSeller = tenantConn.models.Seller || tenantConn.model('Seller', Seller.schema);
+        const tenantUser = await TenantSeller.findOne({ email: normalizedEmail });
+        if (tenantUser && (await tenantUser.comparePassword(rawPassword))) {
+          addMatchedLocation(matchLocationDoc(tenantUser, loc));
+        }
+      } catch (e) {
+        console.error(`[Resolve Seller Locations] Error checking tenant ${dbName}:`, e.message);
+      }
+    }
+
+    // 2. Also check default DB if seller was created there with an assigned location
+    try {
+      const defaultUser = await Seller.findOne({ email: normalizedEmail });
+      if (defaultUser && (await defaultUser.comparePassword(rawPassword))) {
+        const resolved = matchLocationDoc(defaultUser, null);
+        if (resolved) addMatchedLocation(resolved);
+      }
+    } catch (e) {
+      console.error('[Resolve Seller Locations] Error checking default DB:', e.message);
+    }
+
+    const matchedLocations = Array.from(matchedMap.values());
+    res.json({
+      verified: matchedLocations.length > 0,
+      locations: matchedLocations
+    });
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
@@ -142,8 +293,8 @@ router.post('/login', async (req, res) => {
   const normalizedEmail = String(email || '').trim().toLowerCase();
   try {
     let user = null;
-    let foundLocationId = null;
-    let foundDbName = null;
+    let foundLocationId = req.locationId || null;
+    let foundDbName = req.dbName || null;
 
     // First try finding in the active (global or currently resolved) database
     const { Seller: SellerModel } = getModels(req);
@@ -152,8 +303,10 @@ router.post('/login', async (req, res) => {
     const hasExplicitTenant = Boolean(
       req.headers['x-tenant-id'] ||
       req.headers['x-db-name'] ||
+      (req.headers['x-location'] && req.headers['x-location'] !== 'global') ||
       req.body.locationId ||
-      req.body.dbName
+      req.body.dbName ||
+      req.body.location
     );
 
     // Only search across all tenant DBs if no explicit tenant was selected
@@ -172,7 +325,7 @@ router.post('/login', async (req, res) => {
       for (const loc of locations) {
         const locId = loc._id.toString();
         const cityClean = loc.city.toLowerCase().replace(/\s+/g, '-');
-        const dbName = `zudo-${cityClean}`;
+        const dbName = loc.dbName || `zudo-${cityClean}`;
         
         try {
           const tenantConn = await connectDBByLocation(locId, dbName);
@@ -192,6 +345,26 @@ router.post('/login', async (req, res) => {
     }
 
     if (user && (await user.comparePassword(password))) {
+      // Enforce assigned location when seller has an explicit locationId or dbName
+      const assignedLocId = user.locationId ? String(user.locationId) : null;
+      const assignedDbName = user.dbName ? String(user.dbName).trim().toLowerCase() : null;
+      const requestedTarget = req.body.dbName || req.body.location || req.body.locationId || foundDbName || foundLocationId;
+
+      if ((assignedLocId || assignedDbName) && requestedTarget) {
+        const resolvedReq = await resolveLocationTarget(requestedTarget);
+        const reqLocId = resolvedReq?.locationId || (foundLocationId ? String(foundLocationId) : null);
+        const reqDb = resolvedReq?.dbName || (foundDbName ? String(foundDbName).trim().toLowerCase() : null);
+
+        const idMatches = assignedLocId && reqLocId && assignedLocId === reqLocId;
+        const dbMatches = assignedDbName && reqDb && assignedDbName === reqDb;
+        if (!idMatches && !dbMatches) {
+          return res.status(401).json({ message: 'Invalid location selected for this seller account' });
+        }
+      }
+
+      const finalLocationId = assignedLocId || foundLocationId;
+      const finalDbName = assignedDbName || foundDbName;
+
       user.tokenVersion = (user.tokenVersion || 0) + 1;
       await user.save();
       
@@ -200,8 +373,8 @@ router.post('/login', async (req, res) => {
           id: user._id, 
           role: 'seller',
           tokenVersion: user.tokenVersion,
-          locationId: foundLocationId,
-          dbName: foundDbName
+          locationId: finalLocationId,
+          dbName: finalDbName
         }, 
         process.env.JWT_SECRET, 
         { expiresIn: '30d' }
@@ -221,8 +394,9 @@ router.post('/login', async (req, res) => {
         businessName: businessName,
         phone: user.phone,
         storePic: user.storePic,
-        locationId: foundLocationId,
-        dbName: foundDbName
+        locationId: finalLocationId,
+        locationName: user.locationName || null,
+        dbName: finalDbName
       });
     } else {
       res.status(401).json({ message: 'Invalid email or password' });
