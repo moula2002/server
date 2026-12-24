@@ -146,27 +146,87 @@ async function loadCommissions(req) {
   }
 }
 
-// Helper: Re-calculate all products with current commission rules
-async function applyCommissionToAllProducts(req) {
-  const commissions = await loadCommissions(req);
-  if (!commissions || commissions.length === 0) return { updatedCount: 0, logs: [] };
+// Helper: Load commissions directly from a specific Mongoose connection (tenant or default DB)
+async function loadCommissionsFromConnection(connection) {
+  if (!connection) return [];
+  try {
+    const db = connection.db || connection;
+    if (db && typeof db.collection === 'function') {
+      const rawComms = await db.collection('commissions').find().toArray();
+      if (!rawComms || rawComms.length === 0) return [];
+      const categories = await db.collection('categories').find().toArray();
+      const catMap = new Map(categories.map(c => [c._id.toString(), c]));
+      return rawComms.map(c => ({
+        ...c,
+        categoryId: c.categoryId ? (catMap.get(c.categoryId.toString()) || c.categoryId) : null
+      }));
+    }
+    const CommissionModel = connection.models?.Commission || connection.model('Commission', require('../models/Commission').schema);
+    return await CommissionModel.find().populate('categoryId').lean();
+  } catch (err) {
+    console.error('[commissions] Connection commission load failed:', err.message);
+    return [];
+  }
+}
 
+// Helper: Re-calculate all products with current commission rules (including resetting to 0 when rules are deleted)
+async function applyCommissionToAllProducts(req, options = {}) {
+  const { categoryId = null } = options || {};
   let totalUpdated = 0;
 
-  const updateProductList = async (ProductModel) => {
+  const normalizeObjId = (val) => {
+    const raw = val?._id || val;
+    return raw ? String(raw) : '';
+  };
+
+  const hasVariantChanges = (prevArr = [], nextArr = []) => {
+    if (prevArr.length !== nextArr.length) return true;
+    for (let i = 0; i < prevArr.length; i++) {
+      const a = prevArr[i] || {};
+      const b = nextArr[i] || {};
+      if (
+        Number(a.price) !== Number(b.price) ||
+        Number(a.sellerPrice) !== Number(b.sellerPrice) ||
+        Number(a.commissionValue) !== Number(b.commissionValue) ||
+        Number(a.commissionAmount) !== Number(b.commissionAmount) ||
+        Number(a.adminCommissionPerBaseUnit) !== Number(b.adminCommissionPerBaseUnit) ||
+        String(a.commissionType || '') !== String(b.commissionType || '')
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const updateProductList = async (ProductModel, commissions = [], filterCatId = null) => {
     if (!ProductModel) return 0;
-    const products = await ProductModel.find().lean();
+    const catIdStr = filterCatId ? String(filterCatId) : null;
+    const catObjId = catIdStr && mongoose.Types.ObjectId.isValid(catIdStr) ? new mongoose.Types.ObjectId(catIdStr) : null;
+    const findQuery = catIdStr
+      ? { $or: [{ categoryId: catIdStr }, ...(catObjId ? [{ categoryId: catObjId }] : [])] }
+      : {};
+
+    const products = await ProductModel.find(findQuery).lean();
     let count = 0;
     for (const p of products) {
       const updated = applyCommission(p, commissions);
-      if (
-        updated.price !== p.price ||
-        updated.b2bPrice !== p.b2bPrice ||
-        updated.sellerPrice !== p.sellerPrice ||
-        updated.commissionValue !== p.commissionValue ||
-        updated.commissionType !== p.commissionType ||
-        updated.commissionAmount !== p.commissionAmount
-      ) {
+      const changed =
+        Number(updated.price) !== Number(p.price) ||
+        Number(updated.b2bPrice) !== Number(p.b2bPrice) ||
+        Number(updated.sellerPrice) !== Number(p.sellerPrice) ||
+        Number(updated.commissionValue) !== Number(p.commissionValue) ||
+        Number(updated.commissionRate) !== Number(p.commissionRate) ||
+        Number(updated.adminCommissionPerBaseUnit) !== Number(p.adminCommissionPerBaseUnit) ||
+        Number(updated.commissionPerProductUnit) !== Number(p.commissionPerProductUnit) ||
+        Number(updated.commissionAmount) !== Number(p.commissionAmount) ||
+        Number(updated.customerUnitBasePrice) !== Number(p.customerUnitBasePrice) ||
+        Number(updated.customerFinalPricePerProductUnit) !== Number(p.customerFinalPricePerProductUnit) ||
+        Number(updated.totalStockCommission) !== Number(p.totalStockCommission) ||
+        String(updated.commissionType || '') !== String(p.commissionType || '') ||
+        hasVariantChanges(p.b2b, updated.b2b) ||
+        hasVariantChanges(p.b2c, updated.b2c);
+
+      if (changed) {
         await ProductModel.findByIdAndUpdate(p._id, {
           sellerPrice: updated.sellerPrice,
           sellerUnitPrice: updated.sellerPrice,
@@ -214,27 +274,64 @@ async function applyCommissionToAllProducts(req) {
 
   if (!req.locationId) {
     try {
-      const centralConn = await mongoose.createConnection(process.env.MONGODB_URI).asPromise();
+      const { getCentralConn, resolveLocationDbName } = require('../utils/aggregator');
+      const centralConn = await getCentralConn();
       const CentralLocation = centralConn.models.Location || centralConn.model('Location', require('../models/Location').schema);
-      const locations = await CentralLocation.find({ isActive: true }).lean();
-      await centralConn.close();
+      const locations = await CentralLocation.find({ isActive: { $ne: false } }).lean();
+      const queriedDbNames = new Set();
 
       for (const loc of locations) {
         try {
           const { connectDBByLocation } = require('../utils/db_manager');
-          const cityClean = loc.city.toLowerCase().replace(/\s+/g, '-');
-          const dbName = `zudo-${cityClean}`;
+          const dbName = resolveLocationDbName(loc);
           const connection = await connectDBByLocation(loc._id.toString(), dbName);
+          if (connection?.name) queriedDbNames.add(connection.name);
+
           const TenantProduct = connection.models.Product || connection.model('Product', require('../models/Product').schema);
-          totalUpdated += await updateProductList(TenantProduct);
+          if (categoryId) {
+            const catIdStr = normalizeObjId(categoryId);
+            const catObjId = mongoose.Types.ObjectId.isValid(catIdStr) ? new mongoose.Types.ObjectId(catIdStr) : null;
+            const TenantCategory = connection.models.Category || connection.model('Category', require('../models/Category').schema);
+            const hasCat = await TenantCategory.exists({ _id: catObjId || catIdStr });
+            const hasProd = await TenantProduct.exists({ $or: [{ categoryId: catIdStr }, ...(catObjId ? [{ categoryId: catObjId }] : [])] });
+            if (!hasCat && !hasProd) continue;
+          }
+
+          const dbCommissions = await loadCommissionsFromConnection(connection);
+          totalUpdated += await updateProductList(TenantProduct, dbCommissions, categoryId);
         } catch (e) {
           console.error(`Failed to update products for tenant ${loc.city}:`, e.message);
         }
       }
-    } catch (e) {}
+
+      // Also recalculate default mongoose connection if it holds global/legacy data and isn't already queried
+      if (mongoose.connection?.readyState === 1 && !queriedDbNames.has(mongoose.connection.name) && mongoose.connection.name !== 'zudo-central') {
+        try {
+          const DefaultProduct = mongoose.models.Product || mongoose.model('Product', require('../models/Product').schema);
+          let shouldCheckDefault = !categoryId;
+          if (categoryId) {
+            const catIdStr = normalizeObjId(categoryId);
+            const catObjId = mongoose.Types.ObjectId.isValid(catIdStr) ? new mongoose.Types.ObjectId(catIdStr) : null;
+            const DefaultCategory = mongoose.models.Category || mongoose.model('Category', require('../models/Category').schema);
+            const hasCat = await DefaultCategory.exists({ _id: catObjId || catIdStr });
+            const hasProd = await DefaultProduct.exists({ $or: [{ categoryId: catIdStr }, ...(catObjId ? [{ categoryId: catObjId }] : [])] });
+            shouldCheckDefault = Boolean(hasCat || hasProd);
+          }
+          if (shouldCheckDefault) {
+            const defaultComms = await loadCommissionsFromConnection(mongoose.connection);
+            totalUpdated += await updateProductList(DefaultProduct, defaultComms, categoryId);
+          }
+        } catch (defErr) {
+          console.error('Failed to update products for default DB:', defErr.message);
+        }
+      }
+    } catch (e) {
+      console.error('Global applyCommissionToAllProducts failed:', e.message);
+    }
   } else {
+    const commissions = await loadCommissions(req);
     const { Product } = getModels(req);
-    totalUpdated += await updateProductList(Product);
+    totalUpdated += await updateProductList(Product, commissions, categoryId);
   }
 
   return { updatedCount: totalUpdated, logs: [`Applied commissions to ${totalUpdated} products.`] };
@@ -359,7 +456,10 @@ const listProducts = async (req, res, localOnly = false) => {
             console.error('Error fetching seller in global access:', e);
           }
         }
-        return applyCommission(enriched, commissions);
+        const prodComms = p.locationId
+          ? commissions.filter(c => !c.locationId || String(c.locationId) === String(p.locationId))
+          : commissions;
+        return applyCommission(enriched, prodComms);
       }));
     } else {
       const { Product, Seller, User } = getModels(req);
@@ -406,7 +506,10 @@ const listProducts = async (req, res, localOnly = false) => {
             console.error('Error fetching seller for product:', e);
           }
         }
-        return applyCommission(enriched, commissions);
+        const prodComms = p.locationId
+          ? commissions.filter(c => !c.locationId || String(c.locationId) === String(p.locationId))
+          : commissions;
+        return applyCommission(enriched, prodComms);
       }));
     }
 
@@ -1217,8 +1320,8 @@ router.post(['/calculate-pricing', '/calculate-price'], async (req, res) => {
       const commissions = await loadCommissions(req);
       const rule = findCategoryCommission(commissions, product.categoryId, targetPackagingType, targetMeasurementBasis, pincode);
 
-      const commType = rule?.commissionType || commissionType || product.commissionType || 'flat';
-      const commVal = rule ? rule.commissionValue : (commissionRate ?? commissionValue ?? product.commissionValue ?? 0);
+      const commType = rule?.commissionType || 'flat';
+      const commVal = rule ? (Number(rule.commissionValue) || 0) : 0;
       const effectiveGst = gstPercent !== undefined ? gstPercent : (product.gstPercent || 0);
 
       const breakdown = calculatePricingBreakdown({
@@ -1308,10 +1411,16 @@ router.get('/:id/pricing', async (req, res) => {
     const stock = getProductAvailableStock(product, variantSize, isB2B ? 'b2b' : 'b2c');
 
     const commissions = await loadCommissions(req);
-    const rule = findCategoryCommission(commissions, product.categoryId, product.unit, req.query.pincode);
+    const rule = findCategoryCommission(
+      commissions,
+      product.categoryId,
+      product.packagingType || product.unit,
+      product.measurementBasis || product.measurementUnit,
+      req.query.pincode
+    );
 
-    const commType = rule?.commissionType || product.commissionType || 'flat';
-    const commVal = rule ? rule.commissionValue : (product.commissionValue || 0);
+    const commType = rule?.commissionType || 'flat';
+    const commVal = rule ? (Number(rule.commissionValue) || 0) : 0;
 
     let unitPrice = 0;
     if (isB2B) {

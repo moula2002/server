@@ -503,7 +503,7 @@ function processProductPricing(payload, commissions = []) {
   if (adminRule) {
     commissionType = adminRule.commissionType === 'percentage' ? 'percentage' : 'flat';
     commissionValue = Number(adminRule.commissionValue) || 0;
-  } else {
+  } else if (!Array.isArray(commissions)) {
     const directComm = payload.adminCommissionPerBaseUnit !== undefined && payload.adminCommissionPerBaseUnit !== null
       ? payload.adminCommissionPerBaseUnit
       : (payload.commissionRate !== undefined && payload.commissionRate !== null
@@ -821,9 +821,6 @@ function applyCommission(product, commissions = [], pincode = null) {
   if (adminRule) {
     commissionType = adminRule.commissionType === 'percentage' ? 'percentage' : 'flat';
     commissionValue = Number(adminRule.commissionValue) || 0;
-  } else if (product.commissionValue !== undefined && product.commissionValue !== null && product.commissionValue !== '') {
-    commissionType = product.commissionType === 'percentage' ? 'percentage' : 'flat';
-    commissionValue = Number(product.commissionValue) || 0;
   }
 
   // Idempotent seller base price extraction

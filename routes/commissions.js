@@ -95,25 +95,39 @@ router.put('/category/:categoryId', protect, async (req, res) => {
 
   try {
     if (!req.locationId) {
-      // Global Access - Update commissions across all active tenant databases
+      // Global Access - Update commissions only on tenant databases that own this category/commission/product
       const { getCentralConn, resolveLocationDbName } = require('../utils/aggregator');
       const centralConn = await getCentralConn();
       const CentralLocation = centralConn.models.Location || centralConn.model('Location', require('../models/Location').schema);
       const locations = await CentralLocation.find({ isActive: { $ne: false } }).lean();
+      const catObjId = mongoose.Types.ObjectId.isValid(categoryId) ? new mongoose.Types.ObjectId(categoryId) : null;
+      const catQuery = { $or: [{ _id: categoryId }, ...(catObjId ? [{ _id: catObjId }] : [])] };
+      const refQuery = { $or: [{ categoryId: categoryId }, ...(catObjId ? [{ categoryId: catObjId }] : [])] };
 
+      let matchedTenantCount = 0;
       for (const loc of locations) {
         try {
           const { connectDBByLocation } = require('../utils/db_manager');
           const dbName = resolveLocationDbName(loc);
           const connection = await connectDBByLocation(loc._id.toString(), dbName);
-          
+
+          const CategoryModel = connection.models.Category || connection.model('Category', require('../models/Category').schema);
           const Commission = connection.models.Commission || connection.model('Commission', require('../models/Commission').schema);
-          
+          const ProductModel = connection.models.Product || connection.model('Product', require('../models/Product').schema);
+
+          const isRelevantTenant = Boolean(
+            (await CategoryModel.exists(catQuery)) ||
+            (await Commission.exists(refQuery)) ||
+            (await ProductModel.exists(refQuery))
+          );
+          if (!isRelevantTenant) continue;
+          matchedTenantCount++;
+
           // Drop obsolete single-unit index if still present
           await dropObsoleteCommissionIndex(Commission);
 
           // 1. Delete all existing rules for this category
-          await Commission.deleteMany({ categoryId });
+          await Commission.deleteMany(refQuery);
 
           // 2. Insert new ones
           if (rulesToInsert.length > 0) {
@@ -123,13 +137,34 @@ router.put('/category/:categoryId', protect, async (req, res) => {
           console.error(`Failed to update commissions for ${loc.city}:`, err.message);
         }
       }
-      try {
-        const { applyCommissionToAllProducts } = require('./products');
-        await applyCommissionToAllProducts(req);
-      } catch (err) {
-        console.error('Failed to apply commissions to all products:', err.message);
+
+      // If category resides in default mongoose connection, update it there too
+      if (mongoose.connection?.readyState === 1 && mongoose.connection.name !== 'zudo-central') {
+        try {
+          const DefaultCategory = mongoose.models.Category || mongoose.model('Category', require('../models/Category').schema);
+          const DefaultCommission = mongoose.models.Commission || mongoose.model('Commission', require('../models/Commission').schema);
+          const DefaultProduct = mongoose.models.Product || mongoose.model('Product', require('../models/Product').schema);
+          const inDefault = matchedTenantCount === 0 || Boolean(
+            (await DefaultCategory.exists(catQuery)) ||
+            (await DefaultCommission.exists(refQuery)) ||
+            (await DefaultProduct.exists(refQuery))
+          );
+          if (inDefault) {
+            await dropObsoleteCommissionIndex(DefaultCommission);
+            await DefaultCommission.deleteMany(refQuery);
+            if (rulesToInsert.length > 0) {
+              await DefaultCommission.insertMany(rulesToInsert, { ordered: false });
+            }
+          }
+        } catch (defErr) {
+          console.error('Failed to update default DB commissions:', defErr.message);
+        }
       }
-      return res.json({ message: 'Commissions updated successfully across all branches.' });
+
+      let syncResult = { updatedCount: 0 };
+      const { applyCommissionToAllProducts } = require('./products');
+      syncResult = await applyCommissionToAllProducts(req, { categoryId });
+      return res.json({ message: 'Commissions updated successfully across relevant branches.', ...syncResult });
     } else {
       const { Commission } = getModels(req);
       
@@ -144,12 +179,8 @@ router.put('/category/:categoryId', protect, async (req, res) => {
         await Commission.insertMany(rulesToInsert, { ordered: false });
       }
 
-      try {
-        const { applyCommissionToAllProducts } = require('./products');
-        await applyCommissionToAllProducts(req);
-      } catch (err) {
-        console.error('Failed to apply commissions to all products:', err.message);
-      }
+      const { applyCommissionToAllProducts } = require('./products');
+      await applyCommissionToAllProducts(req, { categoryId });
       const updated = await Commission.find({ categoryId });
       res.json(updated);
     }
