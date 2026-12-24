@@ -310,6 +310,7 @@ router.post('/resolve-locations', async (req, res) => {
           const found = findActiveLocationDoc(entry?.locationId, entry?.dbName);
           if (found) addMatchedLocation(found);
         });
+        return;
       }
       const primaryFound = findActiveLocationDoc(sellerDoc?.locationId, sellerDoc?.dbName);
       if (primaryFound) {
@@ -1050,7 +1051,8 @@ router.put('/:id', protect, async (req, res) => {
     name, email, phone, password, businessName, businessAddress, 
     gstNumber, panNumber, branchName, accountHolderName, accountNumber, ifscCode,
     creditDays, status, isVerified, b2b, b2c,
-    isProductVisible, pickupLocation
+    isProductVisible, pickupLocation,
+    locationId, locationName, dbName, locationIds, locations: submittedLocations
   } = req.body;
 
   let confirmedPickupLocation;
@@ -1145,6 +1147,35 @@ router.put('/:id', protect, async (req, res) => {
     // Save seller model
     await seller.save();
 
+    // Resolve updated assigned locations if provided in edit payload
+    const requestedLocInputs = [];
+    if (Array.isArray(locationIds) && locationIds.length > 0) {
+      requestedLocInputs.push(...locationIds);
+    }
+    if (Array.isArray(submittedLocations) && submittedLocations.length > 0) {
+      submittedLocations.forEach((loc) => {
+        requestedLocInputs.push(loc?.locationId || loc?._id || loc?.dbName || loc);
+      });
+    }
+    if (requestedLocInputs.length === 0 && (locationId || dbName)) {
+      requestedLocInputs.push(locationId || dbName);
+    }
+
+    const resolvedTargetMap = new Map();
+    for (const input of requestedLocInputs) {
+      const resolved = await resolveLocationTarget(input);
+      if (resolved && !resolvedTargetMap.has(resolved.dbName)) {
+        resolvedTargetMap.set(resolved.dbName, resolved);
+      }
+    }
+    const updatedTargetLocations = Array.from(resolvedTargetMap.values());
+    const hasLocationAssignmentUpdate = updatedTargetLocations.length > 0;
+    const assignedLocationsPayload = updatedTargetLocations.map((l) => ({
+      locationId: l.locationId,
+      locationName: l.locationName,
+      dbName: l.dbName
+    }));
+
     // Define product matching criteria precisely:
     // 1. By sellerId (ObjectId and String)
     // 2. By nested seller._id (ObjectId and String)
@@ -1190,6 +1221,74 @@ router.put('/:id', protect, async (req, res) => {
     if (b2b !== undefined) sellerUpdateFields.b2b = b2b;
     if (b2c !== undefined) sellerUpdateFields.b2c = b2c;
     if (isVis !== undefined) sellerUpdateFields.isProductVisible = isVis;
+    if (password) sellerUpdateFields.password = seller.password;
+    if (confirmedPickupLocation) sellerUpdateFields.pickupLocation = confirmedPickupLocation;
+    if (hasLocationAssignmentUpdate) {
+      sellerUpdateFields.assignedLocations = assignedLocationsPayload;
+      sellerUpdateFields.locationId = updatedTargetLocations[0].locationId;
+      sellerUpdateFields.locationName = updatedTargetLocations[0].locationName;
+      sellerUpdateFields.dbName = updatedTargetLocations[0].dbName;
+    }
+
+    // Sync target locations when assigned locations were edited (upsert new branches, remove deselected ones)
+    if (hasLocationAssignmentUpdate) {
+      const savedPlain = seller.toObject ? seller.toObject() : { ...seller };
+      const keptDbNames = new Set();
+      let primaryAssignedConn = null;
+
+      for (const loc of updatedTargetLocations) {
+        try {
+          const tenantConn = await connectDBByLocation(loc.locationId, loc.dbName);
+          if (tenantConn?.name) keptDbNames.add(tenantConn.name);
+          if (!primaryAssignedConn) primaryAssignedConn = tenantConn;
+
+          const existingInBranch = await tenantConn.collection('sellers').findOne({
+            $or: [{ _id: sellerIdStr }, ...(sellerObjId ? [{ _id: sellerObjId }] : [])]
+          });
+
+          const branchFields = {
+            ...sellerUpdateFields,
+            locationId: loc.locationId,
+            locationName: loc.locationName,
+            dbName: loc.dbName,
+            assignedLocations: assignedLocationsPayload
+          };
+
+          if (existingInBranch) {
+            await tenantConn.collection('sellers').updateMany(
+              { $or: [{ _id: sellerIdStr }, ...(sellerObjId ? [{ _id: sellerObjId }] : [])] },
+              { $set: branchFields }
+            );
+          } else {
+            const { locationId: _oldLocId, locationName: _oldLocName, dbName: _oldDbName, ...restSeller } = savedPlain;
+            await tenantConn.collection('sellers').insertOne({
+              ...restSeller,
+              ...branchFields,
+              _id: sellerObjId || seller._id,
+              updatedAt: new Date()
+            });
+          }
+        } catch (locSyncErr) {
+          console.error(`Error syncing seller to target location DB (${loc.dbName}):`, locSyncErr.message);
+        }
+      }
+
+      if (primaryAssignedConn) {
+        targetConn = primaryAssignedConn;
+      }
+
+      // Remove stale seller copies from unselected branch DBs (preserving default and central DBs)
+      for (const conn of allConns) {
+        if (!conn || conn.name === mongoose.connection.name || conn.name === 'zudo-central' || keptDbNames.has(conn.name)) continue;
+        try {
+          await conn.collection('sellers').deleteMany({
+            $or: [{ _id: sellerIdStr }, ...(sellerObjId ? [{ _id: sellerObjId }] : [])]
+          });
+        } catch (delErr) {
+          console.error(`Error removing seller from unselected DB (${conn.name}):`, delErr.message);
+        }
+      }
+    }
 
     // Direct atomic updates across ALL cluster databases to guarantee 100% persistence
     for (const conn of allConns) {
@@ -1197,7 +1296,9 @@ router.put('/:id', protect, async (req, res) => {
         const fields = confirmedPickupLocation && conn.name !== targetConn?.name
           ? { ...sellerUpdateFields, pickupLocation: confirmedPickupLocation }
           : sellerUpdateFields;
-        if (Object.keys(fields).length > 0) {
+        if (hasLocationAssignmentUpdate && conn.name !== mongoose.connection.name) {
+          // Branch DBs were already synced/pruned above; only sync pickupLocation or product visibility below
+        } else if (Object.keys(fields).length > 0) {
           await conn.collection('sellers').updateMany(
             { $or: [{ _id: sellerIdStr }, ...(sellerObjId ? [{ _id: sellerObjId }] : [])] },
             { $set: fields }
