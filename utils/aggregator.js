@@ -12,8 +12,76 @@ const getCentralConn = async () => {
   return centralConn;
 };
 
+const resolveLocationDbName = (loc) => {
+  if (!loc) return null;
+  const cityClean = String(loc.city || '').trim().toLowerCase().replace(/\s+/g, '-');
+  let dbName = loc.dbName
+    || (loc.name && String(loc.name).toLowerCase().startsWith('zudo-') ? String(loc.name).toLowerCase() : null)
+    || (cityClean ? `zudo-${cityClean}` : null);
+  if (dbName === 'zudo-bangalore') dbName = 'zudo-bengaluru';
+  return dbName;
+};
+
+const SCHEMAS = {
+  Product: require('../models/Product').schema,
+  Order: require('../models/Order').schema,
+  Category: require('../models/Category').schema,
+  SubCategory: require('../models/SubCategory').schema,
+  Seller: require('../models/Seller').schema,
+  Driver: require('../models/Driver').schema,
+  User: require('../models/User').schema,
+  Admin: require('../models/Admin').schema,
+  Sales: require('../models/Sales').schema,
+  CashCollector: require('../models/CashCollector').schema,
+  Location: require('../models/Location').schema,
+  SellerPayment: require('../models/SellerPayment').schema,
+  PaymentAuditLog: require('../models/PaymentAuditLog').schema,
+  SellerInvoice: require('../models/SellerInvoice').schema,
+  Review: require('../models/Review').schema,
+  DeliverySlot: require('../models/DeliverySlot').schema,
+  Commission: require('../models/Commission').schema,
+  Deposit: require('../models/Deposit').schema,
+  Attendance: require('../models/Attendance').schema,
+  Banner: require('../models/Banner').schema,
+  PopupAd: require('../models/PopupAd').schema,
+  Notification: require('../models/Notification').schema,
+  Feed: require('../models/Feed').schema,
+};
+
+const ensureModelsOnConnection = (connection) => {
+  Object.keys(SCHEMAS).forEach((name) => {
+    if (!connection.models[name]) {
+      connection.model(name, SCHEMAS[name]);
+    }
+  });
+};
+
+const runQueryOnConnection = async (connection, modelName, query, populate, select, sort) => {
+  ensureModelsOnConnection(connection);
+  const Model = connection.models[modelName];
+  if (!Model) return [];
+
+  let mongooseQuery = Model.find(query);
+  if (populate) {
+    if (Array.isArray(populate)) {
+      populate.forEach(p => {
+        mongooseQuery = mongooseQuery.populate(p);
+      });
+    } else {
+      mongooseQuery = mongooseQuery.populate(populate);
+    }
+  }
+  if (select) {
+    mongooseQuery = mongooseQuery.select(select);
+  }
+  if (sort) {
+    mongooseQuery = mongooseQuery.sort(sort);
+  }
+  return mongooseQuery.lean();
+};
+
 /**
- * Aggregates data from all active tenant databases
+ * Aggregates data from all active tenant databases (and default global connection if not already queried)
  * @param {string} modelName - e.g. 'Product', 'Order', 'Category', 'Seller', 'Driver', 'User', 'SubCategory'
  * @param {Object} req - Express request
  * @param {Object} query - Mongoose find query
@@ -26,77 +94,21 @@ const aggregateGET = async (modelName, req, query = {}, populate = [], select = 
   try {
     const central = await getCentralConn();
     const CentralLocation = central.models.Location || central.model('Location', require('../models/Location').schema);
-    const locations = await CentralLocation.find({ isActive: true }).lean();
+    const locations = await CentralLocation.find({ isActive: { $ne: false } }).lean();
 
-    if (!locations || locations.length === 0) {
-      return [];
-    }
-
-    const schemas = {
-      Product: require('../models/Product').schema,
-      Order: require('../models/Order').schema,
-      Category: require('../models/Category').schema,
-      SubCategory: require('../models/SubCategory').schema,
-      Seller: require('../models/Seller').schema,
-      Driver: require('../models/Driver').schema,
-      User: require('../models/User').schema,
-      Admin: require('../models/Admin').schema,
-      CashCollector: require('../models/CashCollector').schema,
-      Location: require('../models/Location').schema,
-      SellerPayment: require('../models/SellerPayment').schema,
-      PaymentAuditLog: require('../models/PaymentAuditLog').schema,
-      SellerInvoice: require('../models/SellerInvoice').schema,
-      Review: require('../models/Review').schema,
-      DeliverySlot: require('../models/DeliverySlot').schema,
-      Commission: require('../models/Commission').schema,
-      Deposit: require('../models/Deposit').schema,
-      Attendance: require('../models/Attendance').schema,
-      Banner: require('../models/Banner').schema,
-      PopupAd: require('../models/PopupAd').schema,
-      Notification: require('../models/Notification').schema,
-      Feed: require('../models/Feed').schema,
-    };
-
-    const schema = schemas[modelName];
-    if (!schema) {
+    if (!SCHEMAS[modelName]) {
       throw new Error(`Schema not found for model: ${modelName}`);
     }
 
-    const aggregationPromises = locations.map(async (loc) => {
+    const queriedDbNames = new Set();
+    const aggregationPromises = (locations || []).map(async (loc) => {
       try {
         const locationId = loc._id.toString();
-        const cityClean = loc.city.toLowerCase().replace(/\s+/g, '-');
-        const dbName = `zudo-${cityClean}`;
-
+        const dbName = resolveLocationDbName(loc);
         const connection = await connectDBByLocation(locationId, dbName);
-        
-        // Pre-register all models on this tenant connection to prevent populate schema errors
-        Object.keys(schemas).forEach((name) => {
-          if (!connection.models[name]) {
-            connection.model(name, schemas[name]);
-          }
-        });
+        if (connection?.name) queriedDbNames.add(connection.name);
 
-        const Model = connection.models[modelName];
-
-        let mongooseQuery = Model.find(query);
-        if (populate) {
-          if (Array.isArray(populate)) {
-            populate.forEach(p => {
-              mongooseQuery = mongooseQuery.populate(p);
-            });
-          } else {
-            mongooseQuery = mongooseQuery.populate(populate);
-          }
-        }
-        if (select) {
-          mongooseQuery = mongooseQuery.select(select);
-        }
-        if (sort) {
-          mongooseQuery = mongooseQuery.sort(sort);
-        }
-
-        const items = await mongooseQuery.lean();
+        const items = await runQueryOnConnection(connection, modelName, query, populate, select, sort);
 
         // Enrich items with location info
         return items.map(item => ({
@@ -116,8 +128,41 @@ const aggregateGET = async (modelName, req, query = {}, populate = [], select = 
       }
     });
 
-    const results = await Promise.all(aggregationPromises);
-    let flattened = results.flat();
+    const tenantResults = await Promise.all(aggregationPromises);
+    let flattened = [];
+    const seenIds = new Set();
+
+    const addUnique = (item) => {
+      const idKey = item?._id ? String(item._id) : null;
+      if (idKey) {
+        if (seenIds.has(idKey)) return;
+        seenIds.add(idKey);
+      }
+      flattened.push(item);
+    };
+
+    tenantResults.flat().forEach(addUnique);
+
+    // Also include documents from the primary/default mongoose connection (e.g. Global/legacy docs)
+    if (mongoose.connection?.readyState === 1 && !queriedDbNames.has(mongoose.connection.name)) {
+      try {
+        const defaultItems = await runQueryOnConnection(mongoose.connection, modelName, query, populate, select, sort);
+        const locById = new Map((locations || []).map(l => [String(l._id), l]));
+        defaultItems.forEach((item) => {
+          const matchedLoc = item.locationId ? locById.get(String(item.locationId)) : null;
+          addUnique({
+            ...item,
+            locationId: item.locationId || null,
+            locationName: matchedLoc?.city || item.locationName || 'Global',
+            location: item.location || (matchedLoc
+              ? { _id: matchedLoc._id, city: matchedLoc.city, name: matchedLoc.name || resolveLocationDbName(matchedLoc), state: matchedLoc.state }
+              : { _id: null, city: 'Global', name: mongoose.connection.name || 'global', state: '' })
+          });
+        });
+      } catch (defaultErr) {
+        console.error(`[Aggregator] Error querying ${modelName} from default connection:`, defaultErr.message);
+      }
+    }
 
     // Perform sorting in memory if sort is specified
     if (sort) {
@@ -147,4 +192,55 @@ const aggregateGET = async (modelName, req, query = {}, populate = [], select = 
   }
 };
 
-module.exports = { aggregateGET, getCentralConn };
+/**
+ * Find a single document by ID across active branch DBs and default DB (used in Global mode mutations/lookups)
+ */
+const findDocAcrossTenants = async (modelName, id, req = null, condition = {}) => {
+  if (!id || !mongoose.Types.ObjectId.isValid(id) || !SCHEMAS[modelName]) {
+    return null;
+  }
+  const filter = { _id: id, ...condition };
+
+  // 1. Check current request DB first if present
+  if (req?.db) {
+    try {
+      ensureModelsOnConnection(req.db);
+      const CurrentModel = req.db.models[modelName];
+      const doc = await CurrentModel.findOne(filter);
+      if (doc) return { doc, Model: CurrentModel, conn: req.db, location: null };
+    } catch (e) {}
+  }
+
+  // 2. Check default mongoose connection
+  if (mongoose.connection?.readyState === 1) {
+    try {
+      ensureModelsOnConnection(mongoose.connection);
+      const DefaultModel = mongoose.connection.models[modelName];
+      const doc = await DefaultModel.findOne(filter);
+      if (doc) return { doc, Model: DefaultModel, conn: mongoose.connection, location: null };
+    } catch (e) {}
+  }
+
+  // 3. Check all active branch tenant databases
+  try {
+    const central = await getCentralConn();
+    const CentralLocation = central.models.Location || central.model('Location', require('../models/Location').schema);
+    const locations = await CentralLocation.find({ isActive: { $ne: false } }).lean();
+    for (const loc of locations) {
+      try {
+        const dbName = resolveLocationDbName(loc);
+        const conn = await connectDBByLocation(loc._id.toString(), dbName);
+        ensureModelsOnConnection(conn);
+        const TenantModel = conn.models[modelName];
+        const doc = await TenantModel.findOne(filter);
+        if (doc) return { doc, Model: TenantModel, conn, location: loc };
+      } catch (e) {}
+    }
+  } catch (err) {
+    console.error(`[Aggregator] findDocAcrossTenants failed for ${modelName}:`, err.message);
+  }
+
+  return null;
+};
+
+module.exports = { aggregateGET, getCentralConn, resolveLocationDbName, findDocAcrossTenants };

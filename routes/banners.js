@@ -10,16 +10,15 @@ console.log('Banners router loaded');
 // Helper to search across tenant connections
 const findInTenantDatabases = async (callback) => {
   try {
-    const { getCentralConn } = require('../utils/aggregator');
+    const { getCentralConn, resolveLocationDbName } = require('../utils/aggregator');
     const central = await getCentralConn();
     const CentralLocation = central.models.Location || central.model('Location', require('../models/Location').schema);
-    const locations = await CentralLocation.find({ isActive: true }).lean();
+    const locations = await CentralLocation.find({ isActive: { $ne: false } }).lean();
     if (!locations || locations.length === 0) return null;
 
     for (const loc of locations) {
       try {
-        const cityClean = loc.city.toLowerCase().replace(/\s+/g, '-');
-        const dbName = `zudo-${cityClean}`;
+        const dbName = resolveLocationDbName(loc);
         const connection = await connectDBByLocation(loc._id.toString(), dbName);
         const TenantBanner = connection.models.Banner || connection.model('Banner', GlobalBanner.schema);
         const result = await callback(TenantBanner, loc);

@@ -324,16 +324,20 @@ const listProducts = async (req, res, localOnly = false) => {
         let enriched = { ...p, sellerName: 'Zudo Official' };
         if (p.sellerId) {
           try {
-            const { connectDBByLocation } = require('../utils/db_manager');
-            const cityClean = p.locationName.toLowerCase().replace(/\s+/g, '-');
-            const dbName = `zudo-${cityClean}`;
-            const tenantConn = await connectDBByLocation(p.locationId.toString(), dbName);
-            const TenantSeller = tenantConn.models.Seller || tenantConn.model('Seller', require('../models/Seller').schema);
-            const TenantUser = tenantConn.models.User || tenantConn.model('User', require('../models/User').schema);
+            let TargetSeller = require('../models/Seller');
+            let TargetUser = require('../models/User');
+            if (p.locationId) {
+              const { connectDBByLocation } = require('../utils/db_manager');
+              const { resolveLocationDbName } = require('../utils/aggregator');
+              const dbName = resolveLocationDbName(p.location || { city: p.locationName });
+              const tenantConn = await connectDBByLocation(p.locationId.toString(), dbName);
+              TargetSeller = tenantConn.models.Seller || tenantConn.model('Seller', require('../models/Seller').schema);
+              TargetUser = tenantConn.models.User || tenantConn.model('User', require('../models/User').schema);
+            }
 
-            let seller = await TenantSeller.findById(p.sellerId).select('businessName storeName name gstNumber panNumber');
+            let seller = await TargetSeller.findById(p.sellerId).select('businessName storeName name gstNumber panNumber');
             if (!seller) {
-              seller = await TenantUser.findById(p.sellerId).select('businessName name gstNumber');
+              seller = await TargetUser.findById(p.sellerId).select('businessName name gstNumber');
             }
 
             if (seller) {

@@ -100,9 +100,39 @@ router.get('/admin/requests', protect, requireReviewer, async (req, res) => {
     return res.status(400).json({ message: 'Invalid page' });
   }
   const pageSize = 50;
+  const selectFields = 'name email phone businessName businessAddress city state pincode savedAddresses b2bDeliveryAddress b2bDeliveryPhone b2bAddressChangeRequest';
+
+  if (!req.locationId) {
+    const { aggregateGET } = require('../utils/aggregator');
+    const allUsers = await aggregateGET(
+      'User',
+      req,
+      { role: 'b2b', 'b2bAddressChangeRequest.status': status },
+      [],
+      selectFields
+    );
+    allUsers.sort((a, b) => {
+      const timeA = new Date(a?.b2bAddressChangeRequest?.requestedAt || 0).getTime();
+      const timeB = new Date(b?.b2bAddressChangeRequest?.requestedAt || 0).getTime();
+      return timeB - timeA;
+    });
+    const start = (page - 1) * pageSize;
+    const paged = allUsers.slice(start, start + pageSize);
+    return res.json({
+      requests: paged.map(user => ({
+        customer: { _id: user._id, name: user.name, email: user.email, businessName: user.businessName },
+        locationId: user.locationId || null,
+        locationName: user.locationName || 'Global',
+        ...deliveryProfile(user)
+      })),
+      page,
+      hasMore: allUsers.length > start + pageSize
+    });
+  }
+
   const users = await getModel('User', req)
     .find({ role: 'b2b', 'b2bAddressChangeRequest.status': status })
-    .select('name email phone businessName businessAddress city state pincode savedAddresses b2bDeliveryAddress b2bDeliveryPhone b2bAddressChangeRequest')
+    .select(selectFields)
     .sort({ 'b2bAddressChangeRequest.requestedAt': -1, _id: 1 })
     .skip((page - 1) * pageSize)
     .limit(pageSize + 1)
@@ -129,9 +159,17 @@ router.put('/admin/requests/:customerId/:requestId', protect, requireReviewer, a
   if (note !== undefined && (typeof note !== 'string' || note.length > 500)) {
     return res.status(400).json({ message: 'Review note must be at most 500 characters' });
   }
-  const UserModel = getModel('User', req);
-  const customer = await UserModel.findOne({ _id: customerId, role: 'b2b' })
-    .select('b2bAddressChangeRequest');
+
+  let UserModel = getModel('User', req);
+  let customer = await UserModel.findOne({ _id: customerId, role: 'b2b' }).select('b2bAddressChangeRequest');
+  if (!customer && !req.locationId) {
+    const { findDocAcrossTenants } = require('../utils/aggregator');
+    const found = await findDocAcrossTenants('User', customerId, req, { role: 'b2b' });
+    if (found?.Model) {
+      UserModel = found.Model;
+      customer = await UserModel.findOne({ _id: customerId, role: 'b2b' }).select('b2bAddressChangeRequest');
+    }
+  }
   if (!customer) return res.status(404).json({ message: 'B2B customer not found' });
   const request = customer.b2bAddressChangeRequest;
   if (request?._id?.toString() !== requestId || request.status !== 'pending') {

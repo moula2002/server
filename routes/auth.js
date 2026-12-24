@@ -526,19 +526,40 @@ const resolveUserPhone = async (user, req) => {
   return null;
 };
 
+const resolveModelForAction = async (modelName, id, req) => {
+  const DirectModel = getModel(modelName, req);
+  if (req.locationId) {
+    const doc = DirectModel ? await DirectModel.findById(id) : null;
+    return { Model: DirectModel, doc, conn: req.db || mongoose.connection };
+  }
+  const { findDocAcrossTenants } = require('../utils/aggregator');
+  const found = await findDocAcrossTenants(modelName, id, req);
+  if (found) return { Model: found.Model, doc: found.doc, conn: found.conn };
+  return { Model: DirectModel, doc: null, conn: req.db || mongoose.connection };
+};
+
 // @route   GET /api/auth/b2b-pending
 // @desc    Get pending B2B users
 router.get('/b2b-pending', protect, async (req, res) => {
   try {
-    const UserModel = getModel('User', req);
-    const users = await UserModel.find({ role: 'b2b', isVerified: false }).sort('-createdAt');
-    const enrichedUsers = await Promise.all(users.map(async (u) => {
+    let users;
+    let tenantUserModel = getModel('User', req);
+    if (!req.locationId) {
+      const { aggregateGET } = require('../utils/aggregator');
+      users = await aggregateGET('User', req, { role: 'b2b', isVerified: false }, [], '-password', { createdAt: -1 });
+    } else {
+      users = await tenantUserModel.find({ role: 'b2b', isVerified: false }).sort('-createdAt');
+    }
+
+    const enrichedUsers = await Promise.all((users || []).map(async (u) => {
       const uObj = u.toObject ? u.toObject() : { ...u };
       if (!uObj.phone || String(uObj.phone).trim() === '') {
         const foundPhone = await resolveUserPhone(uObj, req);
         if (foundPhone) {
           uObj.phone = foundPhone;
-          UserModel.updateOne({ _id: u._id }, { $set: { phone: foundPhone } }).catch(() => { });
+          if (req.locationId && tenantUserModel) {
+            tenantUserModel.updateOne({ _id: u._id }, { $set: { phone: foundPhone } }).catch(() => { });
+          }
         }
       }
       return uObj;
@@ -553,15 +574,24 @@ router.get('/b2b-pending', protect, async (req, res) => {
 // @desc    Get verified B2B users
 router.get('/b2b-verified', protect, async (req, res) => {
   try {
-    const UserModel = getModel('User', req);
-    const users = await UserModel.find({ role: 'b2b', isVerified: true }).sort('-createdAt');
-    const enrichedUsers = await Promise.all(users.map(async (u) => {
+    let users;
+    let tenantUserModel = getModel('User', req);
+    if (!req.locationId) {
+      const { aggregateGET } = require('../utils/aggregator');
+      users = await aggregateGET('User', req, { role: 'b2b', isVerified: true }, [], '-password', { createdAt: -1 });
+    } else {
+      users = await tenantUserModel.find({ role: 'b2b', isVerified: true }).sort('-createdAt');
+    }
+
+    const enrichedUsers = await Promise.all((users || []).map(async (u) => {
       const uObj = u.toObject ? u.toObject() : { ...u };
       if (!uObj.phone || String(uObj.phone).trim() === '') {
         const foundPhone = await resolveUserPhone(uObj, req);
         if (foundPhone) {
           uObj.phone = foundPhone;
-          UserModel.updateOne({ _id: u._id }, { $set: { phone: foundPhone } }).catch(() => { });
+          if (req.locationId && tenantUserModel) {
+            tenantUserModel.updateOne({ _id: u._id }, { $set: { phone: foundPhone } }).catch(() => { });
+          }
         }
       }
       return uObj;
@@ -605,7 +635,9 @@ router.post('/b2b-verify-submit', protect, async (req, res) => {
 // @desc    Verify a B2B user
 router.put('/verify-b2b/:id', protect, async (req, res) => {
   try {
-    const UserModel = getModel('User', req);
+    const { Model: UserModel, doc: existing, conn } = await resolveModelForAction('User', req.params.id, req);
+    if (!existing || !UserModel) return res.status(404).json({ message: 'User not found' });
+
     const user = await UserModel.findByIdAndUpdate(req.params.id, {
       isVerified: true,
       isWaitingApproval: false,
@@ -615,7 +647,7 @@ router.put('/verify-b2b/:id', protect, async (req, res) => {
 
     // Send notification to the user
     try {
-      const NotificationModel = getModel('Notification', req);
+      const NotificationModel = conn?.models?.Notification || conn?.model('Notification', require('../models/Notification').schema) || getModel('Notification', req);
       if (NotificationModel) {
         await NotificationModel.create({
           userId: user._id,
@@ -638,7 +670,9 @@ router.put('/verify-b2b/:id', protect, async (req, res) => {
 // @desc    Reject a B2B user
 router.put('/reject-b2b/:id', protect, async (req, res) => {
   try {
-    const UserModel = getModel('User', req);
+    const { Model: UserModel, doc: existing, conn } = await resolveModelForAction('User', req.params.id, req);
+    if (!existing || !UserModel) return res.status(404).json({ message: 'User not found' });
+
     const user = await UserModel.findByIdAndUpdate(req.params.id, {
       isWaitingApproval: false,
       isVerified: false,
@@ -648,7 +682,7 @@ router.put('/reject-b2b/:id', protect, async (req, res) => {
 
     // Send notification to the user
     try {
-      const NotificationModel = getModel('Notification', req);
+      const NotificationModel = conn?.models?.Notification || conn?.model('Notification', require('../models/Notification').schema) || getModel('Notification', req);
       if (NotificationModel) {
         await NotificationModel.create({
           userId: user._id,
@@ -671,7 +705,9 @@ router.put('/reject-b2b/:id', protect, async (req, res) => {
 // @desc    Block a B2B user
 router.put('/block-b2b/:id', protect, async (req, res) => {
   try {
-    const UserModel = getModel('User', req);
+    const { Model: UserModel, doc: existing, conn } = await resolveModelForAction('User', req.params.id, req);
+    if (!existing || !UserModel) return res.status(404).json({ message: 'User not found' });
+
     const user = await UserModel.findByIdAndUpdate(req.params.id, {
       isVerified: false,
       isWaitingApproval: false,
@@ -681,7 +717,7 @@ router.put('/block-b2b/:id', protect, async (req, res) => {
 
     // Send notification to the user
     try {
-      const NotificationModel = getModel('Notification', req);
+      const NotificationModel = conn?.models?.Notification || conn?.model('Notification', require('../models/Notification').schema) || getModel('Notification', req);
       if (NotificationModel) {
         await NotificationModel.create({
           userId: user._id,
@@ -704,9 +740,9 @@ router.put('/block-b2b/:id', protect, async (req, res) => {
 // @desc    Delete a user
 router.delete('/users/:id', protect, async (req, res) => {
   try {
-    const UserModel = getModel('User', req);
-    const user = await UserModel.findByIdAndDelete(req.params.id);
-    if (!user) return res.status(404).json({ message: 'User not found' });
+    const { Model: UserModel, doc: existing } = await resolveModelForAction('User', req.params.id, req);
+    if (!existing || !UserModel) return res.status(404).json({ message: 'User not found' });
+    await UserModel.findByIdAndDelete(req.params.id);
     res.json({ message: 'User deleted successfully' });
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -800,8 +836,7 @@ router.get('/admins', protect, async (req, res) => {
 // @desc    Update admin account
 router.put('/admins/:id', protect, superAdmin, async (req, res) => {
   try {
-    const AdminModel = getModel('Admin', req);
-    const admin = await AdminModel.findById(req.params.id);
+    const { doc: admin } = await resolveModelForAction('Admin', req.params.id, req);
     if (!admin) return res.status(404).json({ message: 'Admin not found' });
 
     admin.name = req.body.name || admin.name;
@@ -832,8 +867,7 @@ router.put('/admins/:id', protect, superAdmin, async (req, res) => {
 // @desc    Delete admin account
 router.delete('/admins/:id', protect, superAdmin, async (req, res) => {
   try {
-    const AdminModel = getModel('Admin', req);
-    const admin = await AdminModel.findById(req.params.id);
+    const { doc: admin } = await resolveModelForAction('Admin', req.params.id, req);
     if (!admin) return res.status(404).json({ message: 'Admin not found' });
 
     if (admin._id.toString() === req.admin._id.toString()) {
@@ -1214,6 +1248,17 @@ router.post('/cash-collector-login', async (req, res) => {
 // @desc    Get all sales associates
 router.get('/sales', protect, async (req, res) => {
   try {
+    if (!req.locationId) {
+      const { aggregateGET } = require('../utils/aggregator');
+      const sales = await aggregateGET('Sales', req, { role: 'sales' }, [], '-password');
+      const enriched = sales.map((s) => ({
+        ...s,
+        branchName: s.locationName || s.location?.city || 'Global',
+        locationId: s.location && s.location._id ? s.location : s.locationId
+      }));
+      return res.json(enriched);
+    }
+
     const activeDb = req.db || mongoose.connection;
     const SalesModel = activeDb.models.Sales || activeDb.model('Sales', Admin.schema, 'sales');
     const sales = await SalesModel.find({ role: 'sales' }).select('-password');
@@ -1229,8 +1274,7 @@ router.get('/sales', protect, async (req, res) => {
 router.put('/users/:id', protect, async (req, res) => {
   console.log(`[DEBUG] PUT /users/:id hit with id: ${req.params.id}`);
   try {
-    const UserModel = getModel('User', req);
-    const user = await UserModel.findById(req.params.id);
+    const { doc: user } = await resolveModelForAction('User', req.params.id, req);
     if (!user) {
       console.log(`[DEBUG] User not found for id: ${req.params.id}`);
       return res.status(404).json({ message: 'User not found' });
@@ -1258,8 +1302,7 @@ router.put('/users/:id', protect, async (req, res) => {
 // @access  Private/Admin
 router.delete('/users/:id', protect, async (req, res) => {
   try {
-    const UserModel = getModel('User', req);
-    const user = await UserModel.findById(req.params.id);
+    const { doc: user } = await resolveModelForAction('User', req.params.id, req);
     if (!user) return res.status(404).json({ message: 'User not found' });
 
     await user.deleteOne();
@@ -1274,8 +1317,7 @@ router.delete('/users/:id', protect, async (req, res) => {
 // @access  Private/Admin
 router.put('/users/:id/block', protect, async (req, res) => {
   try {
-    const UserModel = getModel('User', req);
-    const user = await UserModel.findById(req.params.id);
+    const { doc: user } = await resolveModelForAction('User', req.params.id, req);
     if (!user) return res.status(404).json({ message: 'User not found' });
 
     user.isBlocked = !user.isBlocked;
@@ -1340,9 +1382,15 @@ router.post('/sales', protect, superAdmin, async (req, res) => {
 
 router.put('/sales/:id', protect, superAdmin, async (req, res) => {
   try {
-    const activeDb = req.db || mongoose.connection;
-    const SalesModel = activeDb.models.Sales || activeDb.model('Sales', Admin.schema, 'sales');
-    const salesAccount = await SalesModel.findById(req.params.id);
+    let salesAccount = null;
+    if (req.locationId) {
+      const activeDb = req.db || mongoose.connection;
+      const SalesModel = activeDb.models.Sales || activeDb.model('Sales', Admin.schema, 'sales');
+      salesAccount = await SalesModel.findById(req.params.id);
+    } else {
+      const found = await resolveModelForAction('Sales', req.params.id, req);
+      salesAccount = found.doc;
+    }
     if (!salesAccount) return res.status(404).json({ message: 'Sales account not found' });
 
     salesAccount.name = req.body.name || salesAccount.name;
@@ -1368,9 +1416,15 @@ router.put('/sales/:id', protect, superAdmin, async (req, res) => {
 
 router.delete('/sales/:id', protect, superAdmin, async (req, res) => {
   try {
-    const activeDb = req.db || mongoose.connection;
-    const SalesModel = activeDb.models.Sales || activeDb.model('Sales', Admin.schema, 'sales');
-    const salesAccount = await SalesModel.findById(req.params.id);
+    let salesAccount = null;
+    if (req.locationId) {
+      const activeDb = req.db || mongoose.connection;
+      const SalesModel = activeDb.models.Sales || activeDb.model('Sales', Admin.schema, 'sales');
+      salesAccount = await SalesModel.findById(req.params.id);
+    } else {
+      const found = await resolveModelForAction('Sales', req.params.id, req);
+      salesAccount = found.doc;
+    }
     if (!salesAccount) return res.status(404).json({ message: 'Sales account not found' });
 
     if (salesAccount._id.toString() === req.admin._id.toString()) {

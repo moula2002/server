@@ -9,8 +9,14 @@ const { getModel } = require('../utils/model_loader');
 // @desc    Get delivery statistics
 router.get('/stats', protect, async (req, res) => {
   try {
-    const OrderModel = getModel('Order', req);
-    const orders = await OrderModel.find({ orderStatus: 'Delivered' });
+    let orders;
+    if (!req.locationId) {
+      const { aggregateGET } = require('../utils/aggregator');
+      orders = await aggregateGET('Order', req, { orderStatus: 'Delivered' });
+    } else {
+      const OrderModel = getModel('Order', req);
+      orders = await OrderModel.find({ orderStatus: 'Delivered' });
+    }
 
     let totalDeliveryTime = 0;
     let deliveredCount = 0;
@@ -84,8 +90,15 @@ router.post('/slots', protect, async (req, res) => {
 // @desc    Update a delivery slot
 router.put('/slots/:id', protect, async (req, res) => {
   try {
-    const SlotModel = getModel('DeliverySlot', req);
-    const slot = await SlotModel.findByIdAndUpdate(req.params.id, req.body, { returnDocument: 'after' });
+    let SlotModel = getModel('DeliverySlot', req);
+    let slot = await SlotModel.findByIdAndUpdate(req.params.id, req.body, { returnDocument: 'after' });
+    if (!slot && !req.locationId) {
+      const { findDocAcrossTenants } = require('../utils/aggregator');
+      const found = await findDocAcrossTenants('DeliverySlot', req.params.id, req);
+      if (found?.Model) {
+        slot = await found.Model.findByIdAndUpdate(req.params.id, req.body, { returnDocument: 'after' });
+      }
+    }
     if (!slot) return res.status(404).json({ message: 'Slot not found' });
     res.json(slot);
   } catch (error) {
@@ -98,7 +111,15 @@ router.put('/slots/:id', protect, async (req, res) => {
 router.delete('/slots/:id', protect, async (req, res) => {
   try {
     const SlotModel = getModel('DeliverySlot', req);
-    const slot = await SlotModel.findByIdAndDelete(req.params.id);
+    let slot = await SlotModel.findByIdAndDelete(req.params.id);
+    if (!slot && !req.locationId) {
+      const { findDocAcrossTenants } = require('../utils/aggregator');
+      const found = await findDocAcrossTenants('DeliverySlot', req.params.id, req);
+      if (found?.doc) {
+        slot = found.doc;
+        await found.doc.deleteOne();
+      }
+    }
     if (!slot) return res.status(404).json({ message: 'Slot not found' });
     res.json({ message: 'Slot deleted' });
   } catch (error) {

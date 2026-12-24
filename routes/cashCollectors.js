@@ -400,31 +400,53 @@ const computeOrderTask = (o) => {
 // @access  Private (Admin)
 router.get('/reconciliation', protect, requireAdminRole, async (req, res) => {
   try {
-    const OrderModel = req.models?.Order || Order;
-    const CashCollectorModel = req.models?.CashCollector || CashCollector;
-    const DriverModel = req.models?.Driver || require('../models/Driver');
-
-    const [orders, collectors, drivers] = await Promise.all([
-      OrderModel.find({
-        $and: [{
-          $or: [
-            { placedBySalesAssociate: { $ne: true }, salesAssociateId: null },
-            { placedBySalesAssociate: true, salesDeliveryOtpIssued: true, type: 'b2b' }
-          ]
-        }],
+    let orders, collectors, drivers;
+    const orderQuery = {
+      $and: [{
         $or: [
-          { cashPersonId: { $ne: null } },
-          { paymentMethod: { $in: ['COD', 'cod', 'Cash', 'cash', 'Cash at Delivery', 'UPI at Delivery'] } }
+          { placedBySalesAssociate: { $ne: true }, salesAssociateId: null },
+          { placedBySalesAssociate: true, salesDeliveryOtpIssued: true, type: 'b2b' }
         ]
-      })
-        .populate('userId', 'name email phone role businessName companyName')
-        .populate('cashPersonId', 'name phone email type status')
-        .populate('driverId', 'name phone vehicleNo type cashManagement')
-        .sort({ createdAt: -1 })
-        .lean(),
-      CashCollectorModel.find({ status: { $ne: 'inactive' } }).select('-password').lean(),
-      DriverModel.find({}).select('name phone vehicleNo vehicleDetails type cashManagement wallet').lean()
-    ]);
+      }],
+      $or: [
+        { cashPersonId: { $ne: null } },
+        { paymentMethod: { $in: ['COD', 'cod', 'Cash', 'cash', 'Cash at Delivery', 'UPI at Delivery'] } }
+      ]
+    };
+
+    if (!req.locationId) {
+      [orders, collectors, drivers] = await Promise.all([
+        aggregateGET(
+          'Order',
+          req,
+          orderQuery,
+          [
+            { path: 'userId', select: 'name email phone role businessName companyName' },
+            { path: 'cashPersonId', select: 'name phone email type status' },
+            { path: 'driverId', select: 'name phone vehicleNo type cashManagement' }
+          ],
+          '',
+          { createdAt: -1 }
+        ),
+        aggregateGET('CashCollector', req, { status: { $ne: 'inactive' } }, [], '-password'),
+        aggregateGET('Driver', req, {}, [], 'name phone vehicleNo vehicleDetails type cashManagement wallet')
+      ]);
+    } else {
+      const OrderModel = req.models?.Order || Order;
+      const CashCollectorModel = req.models?.CashCollector || CashCollector;
+      const DriverModel = req.models?.Driver || require('../models/Driver');
+
+      [orders, collectors, drivers] = await Promise.all([
+        OrderModel.find(orderQuery)
+          .populate('userId', 'name email phone role businessName companyName')
+          .populate('cashPersonId', 'name phone email type status')
+          .populate('driverId', 'name phone vehicleNo type cashManagement')
+          .sort({ createdAt: -1 })
+          .lean(),
+        CashCollectorModel.find({ status: { $ne: 'inactive' } }).select('-password').lean(),
+        DriverModel.find({}).select('name phone vehicleNo vehicleDetails type cashManagement wallet').lean()
+      ]);
+    }
 
     const tasks = orders.map(computeOrderTask);
     const assignedTasks = tasks.filter(t => t.assignedCollectorId);

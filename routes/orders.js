@@ -1108,7 +1108,7 @@ router.get('/admin/all', protect, async (req, res) => {
     const regularOrders = { placedBySalesAssociate: { $ne: true }, salesAssociateId: null };
     const salesOrders = { placedBySalesAssociate: true, salesDeliveryOtpIssued: true, type: 'b2b' };
     const canViewSalesOrders = req.admin && !['sales', 'cash_collector'].includes(req.admin.role) && req.portal !== 'B2C';
-    if (req.portal === 'B2B' || req.portal === 'B2C') {
+    if (req.locationId && (req.portal === 'B2B' || req.portal === 'B2C')) {
       const { User: UserModel } = getModels(req);
       const userFilter = { role: req.portal.toLowerCase() };
       const users = await UserModel.find(userFilter).select('_id');
@@ -1119,7 +1119,7 @@ router.get('/admin/all', protect, async (req, res) => {
 
     if (!req.locationId) {
       const { aggregateGET } = require('../utils/aggregator');
-      const orders = await aggregateGET('Order', req, orderFilter, ['userId', 'driverId', 'returnDriverId', 'cashPersonId', 'items.productId', 'items.seller.sellerId'], '', { createdAt: -1 });
+      let orders = await aggregateGET('Order', req, orderFilter, ['userId', 'driverId', 'returnDriverId', 'cashPersonId', 'items.productId', 'items.seller.sellerId'], '', { createdAt: -1 });
       if (canViewSalesOrders) {
         const defaultSales = await Order.find(salesOrders)
           .populate('userId', 'name email role phone businessName')
@@ -1130,7 +1130,14 @@ router.get('/admin/all', protect, async (req, res) => {
           .lean();
         const listed = new Set(orders.map(order => String(order._id)));
         orders.push(...defaultSales.filter(order => !listed.has(String(order._id))));
-        orders.sort((a, b) => b.createdAt - a.createdAt);
+        orders.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+      }
+      if (req.portal === 'B2B' || req.portal === 'B2C') {
+        const targetRole = req.portal.toLowerCase();
+        orders = orders.filter((order) => {
+          const role = String(order.userId?.role || order.type || '').toLowerCase();
+          return role === targetRole;
+        });
       }
       res.json(orders);
     } else {
@@ -1201,7 +1208,7 @@ router.get('/admin/pickups', protect, async (req, res) => {
     }
 
     const regularOrders = { placedBySalesAssociate: { $ne: true }, salesAssociateId: null };
-    if (req.portal === 'B2B' || req.portal === 'B2C') {
+    if (req.locationId && (req.portal === 'B2B' || req.portal === 'B2C')) {
       const { User: UserModel } = getModels(req);
       const users = await UserModel.find({ role: req.portal.toLowerCase() }).select('_id');
       regularOrders.userId = { $in: users.map(u => u._id) };
@@ -1214,6 +1221,13 @@ router.get('/admin/pickups', protect, async (req, res) => {
     if (!req.locationId) {
       const { aggregateGET } = require('../utils/aggregator');
       orders = await aggregateGET('Order', req, orderFilter, ['userId', 'driverId', 'returnDriverId', 'items.productId', 'items.seller.sellerId'], '', { createdAt: -1 });
+      if (req.portal === 'B2B' || req.portal === 'B2C') {
+        const targetRole = req.portal.toLowerCase();
+        orders = orders.filter((order) => {
+          const role = String(order.userId?.role || order.type || '').toLowerCase();
+          return role === targetRole;
+        });
+      }
     } else {
       const { Order: OrderModel } = getModels(req);
       orders = await OrderModel.find(orderFilter)
