@@ -281,7 +281,12 @@ router.put('/:id', protect, async (req, res) => {
 router.post('/:id/helpful', protect, async (req, res) => {
   try {
     const { Review: ReviewModel } = getModels(req);
-    const review = await ReviewModel.findById(req.params.id);
+    let review = await ReviewModel.findById(req.params.id);
+    if (!review && !req.locationId) {
+      const { findDocAcrossTenants } = require('../utils/aggregator');
+      const found = await findDocAcrossTenants('Review', req.params.id, req);
+      if (found?.doc) review = found.doc;
+    }
     if (!review) return res.status(404).json({ message: 'Review not found' });
 
     const userIdStr = req.user._id.toString();
@@ -368,8 +373,17 @@ router.put('/:id/status', protect, async (req, res) => {
       return res.status(400).json({ message: "Invalid status. Must be 'Approved', 'Pending', or 'Rejected'" });
     }
 
-    const { Review: ReviewModel, Product: ProductModel } = getModels(req);
-    const review = await ReviewModel.findById(req.params.id);
+    let { Review: ReviewModel, Product: ProductModel } = getModels(req);
+    let review = await ReviewModel.findById(req.params.id);
+    if (!review && !req.locationId) {
+      const { findDocAcrossTenants } = require('../utils/aggregator');
+      const found = await findDocAcrossTenants('Review', req.params.id, req);
+      if (found?.doc) {
+        review = found.doc;
+        ReviewModel = found.Model;
+        ProductModel = found.conn?.models?.Product || found.conn?.model('Product', require('../models/Product').schema) || ProductModel;
+      }
+    }
     if (!review) return res.status(404).json({ message: 'Review not found' });
 
     review.status = status;
@@ -399,7 +413,12 @@ router.post('/:id/reply', protect, async (req, res) => {
     }
 
     const { Review: ReviewModel } = getModels(req);
-    const review = await ReviewModel.findById(req.params.id);
+    let review = await ReviewModel.findById(req.params.id);
+    if (!review && !req.locationId) {
+      const { findDocAcrossTenants } = require('../utils/aggregator');
+      const found = await findDocAcrossTenants('Review', req.params.id, req);
+      if (found?.doc) review = found.doc;
+    }
     if (!review) return res.status(404).json({ message: 'Review not found' });
 
     review.adminReply = {
@@ -424,8 +443,17 @@ router.post('/:id/reply', protect, async (req, res) => {
 // @access  Private (Owner or Admin)
 router.delete('/:id', protect, async (req, res) => {
   try {
-    const { Review: ReviewModel, Product: ProductModel } = getModels(req);
-    const review = await ReviewModel.findById(req.params.id);
+    let { Review: ReviewModel, Product: ProductModel } = getModels(req);
+    let review = await ReviewModel.findById(req.params.id);
+    if (!review && !req.locationId) {
+      const { findDocAcrossTenants } = require('../utils/aggregator');
+      const found = await findDocAcrossTenants('Review', req.params.id, req);
+      if (found?.doc) {
+        review = found.doc;
+        ReviewModel = found.Model;
+        ProductModel = found.conn?.models?.Product || found.conn?.model('Product', require('../models/Product').schema) || ProductModel;
+      }
+    }
     if (!review) return res.status(404).json({ message: 'Review not found' });
 
     // Authorization check

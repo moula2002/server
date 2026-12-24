@@ -64,6 +64,11 @@ router.post('/upload', (req, res) => {
 // ─── GET /api/feeds ───────────────────────────────────────────────
 router.get('/', async (req, res) => {
   try {
+    if (!req.locationId) {
+      const { aggregateGET } = require('../utils/aggregator');
+      const feeds = await aggregateGET('Feed', req, {}, [], '', { createdAt: -1 });
+      return res.json(feeds);
+    }
     const FeedModel = getModel('Feed', req);
     const feeds = await FeedModel.find().sort({ createdAt: -1 });
     res.json(feeds);
@@ -75,8 +80,18 @@ router.get('/', async (req, res) => {
 // ─── DELETE /api/feeds/:id ────────────────────────────────────────
 router.delete('/:id', async (req, res) => {
   try {
-    const FeedModel = getModel('Feed', req);
-    const feed = await FeedModel.findByIdAndDelete(req.params.id);
+    let feed = null;
+    if (!req.locationId) {
+      const { findDocAcrossTenants } = require('../utils/aggregator');
+      const found = await findDocAcrossTenants('Feed', req.params.id, req);
+      if (found?.doc) {
+        feed = found.doc;
+        await found.doc.deleteOne();
+      }
+    } else {
+      const FeedModel = getModel('Feed', req);
+      feed = await FeedModel.findByIdAndDelete(req.params.id);
+    }
 
     if (!feed) return res.status(404).json({ message: 'Feed item not found' });
 

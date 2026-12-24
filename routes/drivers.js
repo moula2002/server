@@ -37,11 +37,14 @@ const findDriverModelAndDoc = async (id, req) => {
   // 3. Search across active tenant databases (Global Super Admin mode)
   try {
     const { connectDBByLocation } = require('../utils/db_manager');
-    const LocationModel = CentralDriver.db.models.Location || CentralDriver.db.model('Location', require('../models/Location').schema);
-    const locations = await LocationModel.find({ isActive: true }).lean();
+    const { getCentralConn, resolveLocationDbName } = require('../utils/aggregator');
+    const central = await getCentralConn();
+    const LocationModel = central.models.Location || central.model('Location', require('../models/Location').schema);
+    const locations = await LocationModel.find({ isActive: { $ne: false } }).lean();
     for (const loc of locations) {
       try {
-        const conn = await connectDBByLocation(loc._id.toString());
+        const dbName = resolveLocationDbName(loc);
+        const conn = await connectDBByLocation(loc._id.toString(), dbName);
         const TenantDriver = conn.models.Driver || conn.model('Driver', Driver.schema);
         const doc = await TenantDriver.findById(id);
         if (doc) {

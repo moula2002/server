@@ -91,11 +91,26 @@ router.get('/b2b-customers', protect, multiTenant, async (req, res) => {
     }
 
     const fields = 'name businessName phone email businessAddress city state pincode savedAddresses salesAssociateId isVerified createdAt b2bDeliveryAddress b2bDeliveryPhone';
+    if (req.user?.role !== 'sales') {
+      if (!req.locationId) {
+        const aggregatedUsers = await aggregateGET('User', req, filter, [], fields, { createdAt: -1 });
+        return res.json({
+          customers: aggregatedUsers.map(u => ({
+            ...formatCustomer(u),
+            locationId: u.locationId || null,
+            locationName: u.locationName || 'Global'
+          }))
+        });
+      }
+      const users = await UserModel.find(filter)
+        .select(fields)
+        .sort({ createdAt: -1 });
+      return res.json({ customers: users.map(formatCustomer) });
+    }
+
     const users = await UserModel.find(filter)
       .select(fields)
       .sort({ createdAt: -1 });
-
-    if (req.user?.role !== 'sales') return res.json({ customers: users.map(formatCustomer) });
 
     // Branches outside the signed-in context list only customers assigned to this salesperson.
     const assigned = { role: 'b2b', salesAssociateId: req.user._id };
@@ -285,6 +300,26 @@ const resolveSalesExecutivesMap = async (req, salesIds) => {
   if (map.size < uniqueIds.length && GlobalSales && GlobalSales !== SalesModel) {
     await tryLoad(GlobalSales, GlobalLocation);
   }
+  if (map.size < uniqueIds.length && !req.locationId) {
+    try {
+      const remainingIds = uniqueIds.filter(id => !map.has(id));
+      const aggSales = await aggregateGET('Sales', req, { _id: { $in: remainingIds } }, [], '-password');
+      for (const doc of aggSales) {
+        const key = String(doc._id);
+        if (!map.has(key)) {
+          map.set(key, {
+            _id: doc._id,
+            name: doc.name || '',
+            email: doc.email || '',
+            phone: doc.phone || '',
+            locationId: doc.location || doc.locationId || null,
+            branchName: doc.locationName || doc.location?.city || 'Global',
+            pincodes: Array.isArray(doc.pincodes) ? doc.pincodes : []
+          });
+        }
+      }
+    } catch (e) { /* ignore global sales fallback error */ }
+  }
   return map;
 };
 
@@ -357,19 +392,24 @@ router.get('/b2b-orders', protect, multiTenant, async (req, res) => {
       }
     }
 
-    const ordersQuery = OrderModel.find(filter)
-      .populate('userId', 'name businessName phone email businessAddress city state pincode savedAddresses')
-      .populate('items.productId', 'name imageUrl image')
-      .sort({ createdAt: -1 });
+    const populate = [
+      { path: 'userId', select: 'name businessName phone email businessAddress city state pincode savedAddresses' },
+      { path: 'items.productId', select: 'name imageUrl image' }
+    ];
 
     let formattedOrders;
     if (req.user.role === 'sales') {
       const otpSelect = '+salesDeliveryOtpEncrypted';
-      const populate = [{ path: 'userId', select: 'name businessName' }];
-      const branchOrders = await aggregateGET('Order', req, filter, populate, otpSelect, { createdAt: -1 });
+      const salesPopulate = [{ path: 'userId', select: 'name businessName' }];
+      const branchOrders = await aggregateGET('Order', req, filter, salesPopulate, otpSelect, { createdAt: -1 });
       const GlobalOrder = require('../models/Order');
-      const globalOrders = OrderModel === GlobalOrder ? [] : await GlobalOrder.find(filter).select(otpSelect).populate(populate).lean();
-      const orders = await ordersQuery.select(otpSelect).lean();
+      const globalOrders = OrderModel === GlobalOrder ? [] : await GlobalOrder.find(filter).select(otpSelect).populate(salesPopulate).lean();
+      const orders = await OrderModel.find(filter)
+        .populate('userId', 'name businessName phone email businessAddress city state pincode savedAddresses')
+        .populate('items.productId', 'name imageUrl image')
+        .sort({ createdAt: -1 })
+        .select(otpSelect)
+        .lean();
       const ownOrders = new Map();
       for (const order of [...branchOrders, ...globalOrders, ...orders]) {
         const deliveryOtp = getSalesHistoryDeliveryOtp(order, req.user);
@@ -388,10 +428,17 @@ router.get('/b2b-orders', protect, multiTenant, async (req, res) => {
           }
         });
       }
-      formattedOrders = [...ownOrders.values()].sort((a, b) => b.createdAt - a.createdAt);
+      formattedOrders = [...ownOrders.values()].sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
       res.set('Cache-Control', 'private, no-store');
+    } else if (!req.locationId) {
+      const orders = await aggregateGET('Order', req, filter, populate, '', { createdAt: -1 });
+      const salesMap = await resolveSalesExecutivesMap(req, orders.map(o => o.salesAssociateId));
+      formattedOrders = orders.map(o => formatSalesOrder(o, salesMap));
     } else {
-      const orders = await ordersQuery;
+      const orders = await OrderModel.find(filter)
+        .populate('userId', 'name businessName phone email businessAddress city state pincode savedAddresses')
+        .populate('items.productId', 'name imageUrl image')
+        .sort({ createdAt: -1 });
       const salesMap = await resolveSalesExecutivesMap(req, orders.map(o => o.salesAssociateId));
       formattedOrders = orders.map(o => formatSalesOrder(o, salesMap));
     }
@@ -423,10 +470,21 @@ router.get('/b2b-orders/:id', protect, multiTenant, async (req, res) => {
       return res.status(400).json({ message: 'Invalid order ID' });
     }
 
-    const OrderModel = getModel('Order', req);
-    const order = await OrderModel.findOne({ _id: req.params.id, placedBySalesAssociate: true })
-      .populate('userId', 'name businessName phone email businessAddress city state pincode savedAddresses')
-      .populate('items.productId', 'name imageUrl image');
+    const { findDocAcrossTenants } = require('../utils/aggregator');
+    let order = null;
+    if (req.locationId) {
+      const OrderModel = getModel('Order', req);
+      order = await OrderModel.findOne({ _id: req.params.id, placedBySalesAssociate: true })
+        .populate('userId', 'name businessName phone email businessAddress city state pincode savedAddresses')
+        .populate('items.productId', 'name imageUrl image');
+    } else {
+      const found = await findDocAcrossTenants('Order', req.params.id, req, { placedBySalesAssociate: true });
+      if (found?.Model) {
+        order = await found.Model.findOne({ _id: req.params.id, placedBySalesAssociate: true })
+          .populate('userId', 'name businessName phone email businessAddress city state pincode savedAddresses')
+          .populate('items.productId', 'name imageUrl image');
+      }
+    }
 
     if (!order) {
       return res.status(404).json({ message: 'Sales order not found' });
@@ -456,13 +514,23 @@ router.delete('/b2b-orders/:id', protect, multiTenant, async (req, res) => {
       return res.status(400).json({ message: 'Invalid order ID' });
     }
 
-    const OrderModel = getModel('Order', req);
-    const order = await OrderModel.findOne({ _id: req.params.id, placedBySalesAssociate: true });
+    const { findDocAcrossTenants } = require('../utils/aggregator');
+    let order = null;
+    let TargetOrderModel = getModel('Order', req);
+    if (req.locationId) {
+      order = await TargetOrderModel.findOne({ _id: req.params.id, placedBySalesAssociate: true });
+    } else {
+      const found = await findDocAcrossTenants('Order', req.params.id, req, { placedBySalesAssociate: true });
+      if (found?.doc) {
+        order = found.doc;
+        TargetOrderModel = found.Model;
+      }
+    }
     if (!order) {
       return res.status(404).json({ message: 'Sales order not found' });
     }
 
-    await OrderModel.findByIdAndDelete(req.params.id);
+    await TargetOrderModel.findByIdAndDelete(req.params.id);
 
     try {
       const { getIO } = require('../utils/socket');

@@ -220,11 +220,22 @@ router.post('/', protect, async (req, res) => {
 router.put('/:id/read', protect, async (req, res) => {
   try {
     const NotificationModel = getModel('Notification', req);
-    const notification = await NotificationModel.findByIdAndUpdate(
+    let notification = await NotificationModel.findByIdAndUpdate(
       req.params.id,
       { isRead: true },
       { returnDocument: 'after' }
     );
+    if (!notification && !req.locationId) {
+      const { findDocAcrossTenants } = require('../utils/aggregator');
+      const found = await findDocAcrossTenants('Notification', req.params.id, req);
+      if (found?.Model) {
+        notification = await found.Model.findByIdAndUpdate(
+          req.params.id,
+          { isRead: true },
+          { returnDocument: 'after' }
+        );
+      }
+    }
     res.json(notification);
   } catch (error) {
     res.status(400).json({ message: error.message });
@@ -236,7 +247,15 @@ router.put('/:id/read', protect, async (req, res) => {
 router.delete('/:id', protect, async (req, res) => {
   try {
     const NotificationModel = getModel('Notification', req);
-    await NotificationModel.findByIdAndDelete(req.params.id);
+    let deleted = await NotificationModel.findByIdAndDelete(req.params.id);
+    if (!deleted && !req.locationId) {
+      const { findDocAcrossTenants } = require('../utils/aggregator');
+      const found = await findDocAcrossTenants('Notification', req.params.id, req);
+      if (found?.doc) {
+        deleted = found.doc;
+        await found.doc.deleteOne();
+      }
+    }
     res.json({ message: 'Notification deleted' });
   } catch (error) {
     res.status(400).json({ message: error.message });

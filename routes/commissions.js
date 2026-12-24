@@ -96,16 +96,15 @@ router.put('/category/:categoryId', protect, async (req, res) => {
   try {
     if (!req.locationId) {
       // Global Access - Update commissions across all active tenant databases
-      const centralConn = await mongoose.createConnection(process.env.MONGODB_URI).asPromise();
+      const { getCentralConn, resolveLocationDbName } = require('../utils/aggregator');
+      const centralConn = await getCentralConn();
       const CentralLocation = centralConn.models.Location || centralConn.model('Location', require('../models/Location').schema);
-      const locations = await CentralLocation.find({ isActive: true }).lean();
-      await centralConn.close();
+      const locations = await CentralLocation.find({ isActive: { $ne: false } }).lean();
 
       for (const loc of locations) {
         try {
           const { connectDBByLocation } = require('../utils/db_manager');
-          const cityClean = loc.city.toLowerCase().replace(/\s+/g, '-');
-          const dbName = `zudo-${cityClean}`;
+          const dbName = resolveLocationDbName(loc);
           const connection = await connectDBByLocation(loc._id.toString(), dbName);
           
           const Commission = connection.models.Commission || connection.model('Commission', require('../models/Commission').schema);
@@ -166,17 +165,16 @@ router.get('/minimum-billing', protect, async (req, res) => {
   try {
     if (!req.locationId) {
       // Global Access - Aggregate from all active tenant databases!
-      const centralConn = await mongoose.createConnection(process.env.MONGODB_URI).asPromise();
+      const { getCentralConn, resolveLocationDbName } = require('../utils/aggregator');
+      const centralConn = await getCentralConn();
       const CentralLocation = centralConn.models.Location || centralConn.model('Location', require('../models/Location').schema);
-      const locations = await CentralLocation.find({ isActive: true }).lean();
-      await centralConn.close();
+      const locations = await CentralLocation.find({ isActive: { $ne: false } }).lean();
 
       const results = [];
       for (const loc of locations) {
         try {
           const { connectDBByLocation } = require('../utils/db_manager');
-          const cityClean = loc.city.toLowerCase().replace(/\s+/g, '-');
-          const dbName = `zudo-${cityClean}`;
+          const dbName = resolveLocationDbName(loc);
           const connection = await connectDBByLocation(loc._id.toString(), dbName);
           const settingB2B = await connection.db.collection('settings').findOne({ key: 'minimumBillAmountB2B' });
           const settingB2C = await connection.db.collection('settings').findOne({ key: 'minimumBillAmountB2C' });
@@ -223,10 +221,10 @@ router.put('/minimum-billing', protect, async (req, res) => {
     if (!req.locationId) {
       // Global Access edit. If targetLocationId is passed, update that specific location.
       // Otherwise, update all locations!
-      const centralConn = await mongoose.createConnection(process.env.MONGODB_URI).asPromise();
+      const { getCentralConn, resolveLocationDbName } = require('../utils/aggregator');
+      const centralConn = await getCentralConn();
       const CentralLocation = centralConn.models.Location || centralConn.model('Location', require('../models/Location').schema);
-      const locations = await CentralLocation.find({ isActive: true }).lean();
-      await centralConn.close();
+      const locations = await CentralLocation.find({ isActive: { $ne: false } }).lean();
 
       const targetLocs = targetLocationId 
         ? locations.filter(l => l._id.toString() === targetLocationId)
@@ -235,8 +233,7 @@ router.put('/minimum-billing', protect, async (req, res) => {
       for (const loc of targetLocs) {
         try {
           const { connectDBByLocation } = require('../utils/db_manager');
-          const cityClean = loc.city.toLowerCase().replace(/\s+/g, '-');
-          const dbName = `zudo-${cityClean}`;
+          const dbName = resolveLocationDbName(loc);
           const connection = await connectDBByLocation(loc._id.toString(), dbName);
           await connection.db.collection('settings').updateOne(
             { key: 'minimumBillAmountB2B' },
