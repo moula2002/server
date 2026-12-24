@@ -122,7 +122,7 @@ function resolveMeasurementBasis(unit, measurementUnit, unitSizeStr) {
 
   const isPackaging = PACKAGING_UNITS.includes(normUnit) || !BASE_MEASUREMENT_UNITS.includes(normUnit);
   const displayPackaging = unit ? String(unit).trim().toUpperCase() : (normUnit ? normUnit.toUpperCase() : 'BAG');
-  const displayMeas = normMeas ? normMeas.toUpperCase() : (measurementUnit ? String(measurementUnit).trim().toUpperCase() : (isPackaging ? null : displayPackaging));
+  const displayMeas = measurementUnit ? String(measurementUnit).trim().toUpperCase() : (normMeas ? normMeas.toUpperCase() : (isPackaging ? null : displayPackaging));
 
   return {
     packagingUnit: displayPackaging,
