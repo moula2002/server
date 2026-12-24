@@ -576,7 +576,7 @@ router.get('/custom-units', async (req, res) => {
       const prods = await Product.find(productFilter).select('unit packagingType measurementBasis measurementUnit customUnits customPackagingUnits customMeasurementUnits b2b').lean();
 
       const BUILTIN_PKG = new Set(['BAG', 'BOX', 'bag', 'box']);
-      const BUILTIN_MEAS = new Set(['KG', 'LITRE', 'kg', 'litre', 'LTR', 'ltr', 'BAG', 'BOX', 'bag', 'box']);
+      const BUILTIN_MEAS = new Set(['KG', 'LITRE', 'kg', 'litre', 'LTR', 'ltr', 'BAG', 'BOX', 'bag', 'box', 'G', 'g']);
 
       for (const p of prods) {
         // Packaging from product fields
