@@ -12,7 +12,20 @@ router.get('/', async (req, res) => {
       res.json(subCategories);
     } else {
       const SubCategoryModel = req.models?.SubCategory || SubCategory;
-      const subCategories = await SubCategoryModel.find();
+      const subCategories = await SubCategoryModel.find().lean();
+      const { resolveLocationContext } = require('../utils/aggregator');
+      const ctx = await resolveLocationContext(req.locationId).catch(() => null);
+      if (ctx) {
+        const locObj = { _id: ctx.location._id, city: ctx.location.city, name: ctx.dbName, state: ctx.location.state };
+        return res.json(subCategories.map(s => ({
+          ...s,
+          locationId: ctx.location._id,
+          locationName: ctx.location.city,
+          location: locObj,
+          locations: [locObj],
+          branchNames: [ctx.location.city]
+        })));
+      }
       res.json(subCategories);
     }
   } catch (error) {

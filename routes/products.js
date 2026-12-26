@@ -601,10 +601,28 @@ const listProducts = async (req, res, localOnly = false) => {
         const prodComms = activeLocId
           ? commissions.filter(c => !c.locationId || String(c.locationId) === String(activeLocId))
           : commissions;
-        return applyCommission(enriched, prodComms, validatedPincode, {
+        const priced = applyCommission(enriched, prodComms, validatedPincode, {
           strictPincode: true,
           locationId: activeLocId
         });
+        const locMeta = ctx?.location || reqCtx.location;
+        if (locMeta) {
+          const locObj = {
+            _id: locMeta._id,
+            city: locMeta.city,
+            name: ctx?.dbName || locMeta.name,
+            state: locMeta.state
+          };
+          return {
+            ...priced,
+            locationId: priced.locationId || locMeta._id,
+            locationName: priced.locationName || locMeta.city,
+            location: priced.location || locObj,
+            locations: Array.isArray(priced.locations) && priced.locations.length > 0 ? priced.locations : [locObj],
+            branchNames: Array.isArray(priced.branchNames) && priced.branchNames.length > 0 ? priced.branchNames : [locMeta.city]
+          };
+        }
+        return priced;
       }));
     }
 
@@ -1046,6 +1064,185 @@ router.post('/', protect, upload.fields([{ name: 'image', maxCount: 3 }, { name:
           isProductVisible = false;
         }
       } catch (e) {}
+    }
+
+    // Multi-branch targeting when Admin passes locationIds or allBranches
+    let rawLocIds = [];
+    if (req.body.locationIds) {
+      try {
+        const parsed = typeof req.body.locationIds === 'string' && req.body.locationIds.trim().startsWith('[')
+          ? JSON.parse(req.body.locationIds)
+          : (Array.isArray(req.body.locationIds) ? req.body.locationIds : String(req.body.locationIds).split(','));
+        if (Array.isArray(parsed)) {
+          rawLocIds = parsed.map(x => String(x || '').trim()).filter(Boolean);
+        }
+      } catch (e) {}
+    }
+    const wantAllBranches = req.body.allBranches === true || req.body.allBranches === 'true';
+
+    if (wantAllBranches || rawLocIds.length > 0) {
+      const { getCentralConn, resolveLocationDbName, resolveLocationContext } = require('../utils/aggregator');
+      const { connectDBByLocation } = require('../utils/db_manager');
+      const targetBranches = [];
+      const seenDbNames = new Set();
+
+      if (wantAllBranches) {
+        const central = await getCentralConn();
+        const CentralLocation = central.models.Location || central.model('Location', require('../models/Location').schema);
+        const activeLocs = await CentralLocation.find({ isActive: { $ne: false } }).lean();
+        for (const loc of activeLocs) {
+          const dbName = resolveLocationDbName(loc);
+          if (dbName && !seenDbNames.has(dbName)) {
+            seenDbNames.add(dbName);
+            const conn = await connectDBByLocation(loc._id.toString(), dbName);
+            targetBranches.push({ loc, dbName, conn });
+          }
+        }
+      } else {
+        for (const id of rawLocIds) {
+          const ctx = await resolveLocationContext(id);
+          if (ctx && !seenDbNames.has(ctx.dbName)) {
+            seenDbNames.add(ctx.dbName);
+            targetBranches.push({ loc: ctx.location, dbName: ctx.dbName, conn: ctx.conn });
+          }
+        }
+      }
+
+      if (targetBranches.length > 0) {
+        const sharedProductId = new mongoose.Types.ObjectId();
+        let primaryCreated = null;
+        const createdBranches = [];
+
+        for (const { loc, dbName, conn } of targetBranches) {
+          const BranchProduct = conn.models.Product || conn.model('Product', require('../models/Product').schema);
+          const BranchSeller = conn.models.Seller || conn.model('Seller', require('../models/Seller').schema);
+          const BranchUser = conn.models.User || conn.model('User', require('../models/User').schema);
+          const branchComms = await loadCommissionsFromConnection(conn);
+          const branchPricing = processProductPricing({
+            name,
+            categoryId,
+            unit: cleanUnit,
+            packagingType,
+            measurementBasis,
+            measurementUnit: measurementBasis,
+            priceBasis,
+            unitSize: req.body.unitSize !== undefined ? req.body.unitSize : 1,
+            sellerPrice: baseSellerEntered,
+            sellerB2bPrice: baseSellerEntered,
+            sellerPricePerBaseUnit: baseSellerEntered,
+            sellerPricePerProductUnit: baseSellerEntered,
+            sellerUnitPrice: baseSellerEntered,
+            price: baseSellerEntered,
+            b2bPrice: baseSellerEntered,
+            commissionType: req.body.commissionType,
+            commissionValue: req.body.commissionValue,
+            commissionAmount: req.body.commissionAmount,
+            stock: stock !== undefined ? stock : (req.body.stock || 0),
+            gstPercent: gstPercent || 0,
+            isGstInclusive: req.body.isGstInclusive !== undefined ? req.body.isGstInclusive : false,
+            b2c: parsedB2c,
+            b2b: parsedB2b,
+            priceTiers: parsedPriceTiers
+          }, branchComms);
+
+          let branchSellerName = finalSellerName;
+          let branchVisible = isProductVisible;
+          if (sellerId) {
+            try {
+              let bSel = await BranchSeller.findById(sellerId).select('businessName storeName name isProductVisible customUnits');
+              if (!bSel) bSel = await BranchUser.findById(sellerId).select('businessName name');
+              if (bSel) {
+                branchSellerName = bSel.businessName || bSel.storeName || bSel.name || branchSellerName;
+                if (bSel.isProductVisible === false) branchVisible = false;
+                if (cleanCustomUnits.length > 0 && bSel.customUnits !== undefined) {
+                  await BranchSeller.findByIdAndUpdate(sellerId, { $addToSet: { customUnits: { $each: cleanCustomUnits } } }).catch(() => {});
+                }
+              }
+            } catch (e) {}
+          }
+
+          const created = await BranchProduct.create({
+            _id: sharedProductId,
+            name,
+            categoryId,
+            subCategoryId: subCategoryId || null,
+            isProductVisible: branchVisible,
+            price: branchPricing.price,
+            b2bPrice: branchPricing.b2bPrice,
+            sellerPrice: branchPricing.sellerPrice,
+            sellerB2bPrice: branchPricing.sellerB2bPrice,
+            sellerUnitPrice: branchPricing.sellerUnitPrice,
+            sellerPricePerBaseUnit: branchPricing.sellerPricePerBaseUnit,
+            productMeasurementUnit: branchPricing.productMeasurementUnit,
+            measurementBasis: branchPricing.measurementBasis || measurementBasis,
+            measurementUnit: branchPricing.measurementUnit || measurementBasis,
+            packagingType: branchPricing.packagingType || packagingType,
+            priceBasis: branchPricing.priceBasis || priceBasis,
+            sellerPricePerProductUnit: branchPricing.sellerPricePerProductUnit,
+            sellerPricePerPackage: branchPricing.sellerPricePerPackage || branchPricing.sellerPricePerProductUnit,
+            customerPricePerPackage: branchPricing.customerPricePerPackage || branchPricing.customerFinalPricePerProductUnit,
+            adminCommissionPerBaseUnit: branchPricing.adminCommissionPerBaseUnit,
+            commissionPerProductUnit: branchPricing.commissionPerProductUnit,
+            customerUnitBasePrice: branchPricing.customerUnitBasePrice,
+            gstAmountPerProductUnit: branchPricing.gstAmountPerProductUnit,
+            customerFinalPricePerProductUnit: branchPricing.customerFinalPricePerProductUnit,
+            totalStockWeight: branchPricing.totalStockWeight,
+            totalStockCommission: branchPricing.totalStockCommission,
+            totalSellerStockValue: branchPricing.totalSellerStockValue,
+            totalStockSubtotal: branchPricing.totalStockSubtotal,
+            totalStockValuation: branchPricing.totalStockValuation,
+            commissionType: branchPricing.commissionType,
+            commissionValue: branchPricing.commissionValue,
+            commissionRate: branchPricing.commissionRate,
+            commissionAmount: branchPricing.commissionAmount,
+            unitCommission: branchPricing.unitCommission,
+            stockTotalCommission: branchPricing.stockTotalCommission,
+            subtotal: branchPricing.subtotal,
+            stockSubtotal: branchPricing.stockSubtotal,
+            gstAmount: branchPricing.gstAmount,
+            sellerGstAmount: branchPricing.sellerGstAmount,
+            stockGstAmount: branchPricing.stockGstAmount,
+            totalAmount: branchPricing.totalAmount,
+            stockTotalAmount: branchPricing.stockTotalAmount,
+            isGstInclusive: branchPricing.isGstInclusive,
+            unitCustomerPrice: branchPricing.unitCustomerPrice,
+            mrp: (req.body.mrp !== undefined && req.body.mrp !== null && req.body.mrp !== '' && Number.isFinite(Number(req.body.mrp)))
+              ? Number(req.body.mrp)
+              : null,
+            gstPercent: gstPercent || 0,
+            moq: parsedMoq,
+            minOrderQuantity: parsedMinOrderQuantity,
+            maxOrderQuantity: parsedMoq,
+            unit: cleanUnit,
+            unitSize: branchPricing.unitSize || req.body.unitSize || 1,
+            customUnits: cleanCustomUnits,
+            sellerId: sellerId || undefined,
+            sellerName: branchSellerName,
+            stock: stock || 0,
+            sku: req.body.sku || '',
+            hsn: req.body.hsn || '',
+            stockStatus: req.body.stockStatus || 'Available',
+            description,
+            imageUrl,
+            images,
+            pdfUrl,
+            rating: 0,
+            variants: [],
+            priceTiers: branchPricing.priceTiers,
+            b2b: branchPricing.b2b,
+            b2c: branchPricing.b2c
+          });
+          if (!primaryCreated) primaryCreated = created.toObject();
+          createdBranches.push({ _id: loc._id, city: loc.city, name: loc.name || dbName, state: loc.state });
+        }
+
+        return res.status(201).json({
+          ...primaryCreated,
+          locations: createdBranches,
+          branchNames: createdBranches.map(b => b.city).filter(Boolean),
+          locationName: createdBranches.map(b => b.city).filter(Boolean).join(', ')
+        });
+      }
     }
 
     const product = await Product.create({
@@ -1856,6 +2053,30 @@ router.delete('/:id', protect, async (req, res) => {
       if (existing.sellerId && existing.sellerId.toString() !== req.user._id.toString()) {
         return res.status(403).json({ message: 'Not authorized to delete products of another seller' });
       }
+    }
+
+    if (!req.locationId) {
+      const { getCentralConn, resolveLocationDbName } = require('../utils/aggregator');
+      const { connectDBByLocation } = require('../utils/db_manager');
+      const central = await getCentralConn();
+      const CentralLocation = central.models.Location || central.model('Location', require('../models/Location').schema);
+      const locations = await CentralLocation.find({ isActive: { $ne: false } }).lean();
+      let deletedCount = 0;
+
+      for (const loc of locations) {
+        try {
+          const conn = await connectDBByLocation(loc._id.toString(), resolveLocationDbName(loc));
+          const TenantProduct = conn.models.Product || conn.model('Product', require('../models/Product').schema);
+          const del = await TenantProduct.findByIdAndDelete(id);
+          if (del) deletedCount++;
+        } catch (e) {}
+      }
+      if (deletedCount === 0) {
+        const delDef = await targetProductModel.findByIdAndDelete(id);
+        if (delDef) deletedCount++;
+      }
+      if (deletedCount === 0) return res.status(404).json({ message: 'Product not found' });
+      return res.json({ message: 'Product deleted successfully', deletedCount });
     }
 
     const product = await targetProductModel.findByIdAndDelete(id);
