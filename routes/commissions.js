@@ -19,8 +19,15 @@ router.get('/', protect, async (req, res) => {
 
     const requestedLoc = req.query.locationId || (req.locationId && !req.isGlobalAccess ? req.locationId : null);
     const cleanPincode = req.query.pincode !== undefined ? String(req.query.pincode || '').trim() : '';
+    const rawPincodes = req.query.pincodes !== undefined ? String(req.query.pincodes || '') : '';
+    const pincodeList = rawPincodes
+      .split(',')
+      .map(p => p.trim())
+      .filter(p => p && p.toLowerCase() !== 'all');
     const filter = {};
-    if (cleanPincode && cleanPincode.toLowerCase() !== 'all') {
+    if (pincodeList.length > 0) {
+      filter.pincode = { $in: pincodeList };
+    } else if (cleanPincode && cleanPincode.toLowerCase() !== 'all') {
       filter.pincode = cleanPincode;
     }
 
@@ -74,8 +81,15 @@ router.get('/category/:categoryId', protect, async (req, res) => {
     const { aggregateGET, resolveLocationContext } = require('../utils/aggregator');
     const requestedLoc = req.query.locationId || (req.locationId && !req.isGlobalAccess ? req.locationId : null);
     const cleanPincode = req.query.pincode !== undefined ? String(req.query.pincode || '').trim() : '';
+    const rawPincodes = req.query.pincodes !== undefined ? String(req.query.pincodes || '') : '';
+    const pincodeList = rawPincodes
+      .split(',')
+      .map(p => p.trim())
+      .filter(p => p && p.toLowerCase() !== 'all');
     const filter = { categoryId };
-    if (cleanPincode && cleanPincode.toLowerCase() !== 'all') {
+    if (pincodeList.length > 0) {
+      filter.pincode = { $in: pincodeList };
+    } else if (cleanPincode && cleanPincode.toLowerCase() !== 'all') {
       filter.pincode = cleanPincode;
     }
 
@@ -109,7 +123,7 @@ router.get('/category/:categoryId', protect, async (req, res) => {
 // @desc    Strict Location & Pincode scoped save/update/delete of category commissions
 router.put('/category/:categoryId', protect, async (req, res) => {
   const { categoryId } = req.params;
-  const { commissions, locationId: bodyLocationId, pincode: bodyPincode } = req.body || {};
+  const { commissions, locationId: bodyLocationId, pincode: bodyPincode, pincodes: bodyPincodes } = req.body || {};
 
   if (!categoryId || !mongoose.Types.ObjectId.isValid(categoryId)) {
     return res.status(400).json({ message: 'Valid Category ID is required' });
@@ -153,13 +167,32 @@ router.put('/category/:categoryId', protect, async (req, res) => {
 
     const { codeSet } = await getActivePincodesForLocation(ctx.conn, ctx.location);
     const cleanScopePin = bodyPincode !== undefined && bodyPincode !== null ? String(bodyPincode).trim() : '';
+    const rawScopePins = Array.isArray(bodyPincodes)
+      ? bodyPincodes.map(p => String(p || '').trim()).filter(Boolean)
+      : [];
 
-    if (cleanScopePin) {
+    const scopePins = [];
+    const scopePinSet = new Set();
+    if (rawScopePins.length > 0) {
+      for (const pin of rawScopePins) {
+        if (pin.toLowerCase() === 'all' || !codeSet.has(pin)) {
+          return res.status(400).json({
+            message: `Pincode "${pin}" is not an active registered pincode for ${ctx.location.city}.`
+          });
+        }
+        if (!scopePinSet.has(pin)) {
+          scopePinSet.add(pin);
+          scopePins.push(pin);
+        }
+      }
+    } else if (cleanScopePin) {
       if (cleanScopePin.toLowerCase() === 'all' || !codeSet.has(cleanScopePin)) {
         return res.status(400).json({
           message: `Pincode "${cleanScopePin}" is not an active registered pincode for ${ctx.location.city}.`
         });
       }
+      scopePinSet.add(cleanScopePin);
+      scopePins.push(cleanScopePin);
     }
 
     if (!Array.isArray(commissions)) {
@@ -177,7 +210,7 @@ router.put('/category/:categoryId', protect, async (req, res) => {
         return res.status(400).json({ message: 'Commission unit is required for every rule.' });
       }
 
-      const pin = String(comm.pincode || cleanScopePin || '').trim();
+      const pin = String(comm.pincode || (scopePins.length === 1 ? scopePins[0] : cleanScopePin) || '').trim();
       if (!pin || pin.toLowerCase() === 'all') {
         return res.status(400).json({ message: 'A specific registered pincode is required for each commission rule.' });
       }
@@ -186,9 +219,9 @@ router.put('/category/:categoryId', protect, async (req, res) => {
           message: `Invalid or inactive pincode "${pin}" for location "${ctx.location.city}".`
         });
       }
-      if (cleanScopePin && pin !== cleanScopePin) {
+      if (scopePinSet.size > 0 && !scopePinSet.has(pin)) {
         return res.status(400).json({
-          message: `Rule pincode "${pin}" does not match selected pincode "${cleanScopePin}".`
+          message: `Rule pincode "${pin}" does not match selected pincode(s).`
         });
       }
 
@@ -217,10 +250,12 @@ router.put('/category/:categoryId', protect, async (req, res) => {
 
     await dropObsoleteCommissionIndex(CommissionModel);
 
-    // Strictly delete ONLY matching (categoryId + selected pincode) in THIS tenant DB
+    // Strictly delete ONLY matching (categoryId + selected pincode(s)) in THIS tenant DB
     const deleteFilter = { categoryId: catObjId };
-    if (cleanScopePin) {
-      deleteFilter.pincode = cleanScopePin;
+    if (scopePins.length === 1) {
+      deleteFilter.pincode = scopePins[0];
+    } else if (scopePins.length > 1) {
+      deleteFilter.pincode = { $in: scopePins };
     }
     await CommissionModel.deleteMany(deleteFilter);
 
@@ -236,13 +271,22 @@ router.put('/category/:categoryId', protect, async (req, res) => {
       locationDoc: ctx.location
     });
 
-    const queryFilter = { categoryId: catObjId, ...(cleanScopePin ? { pincode: cleanScopePin } : {}) };
+    const queryFilter = {
+      categoryId: catObjId,
+      ...(scopePins.length === 1
+        ? { pincode: scopePins[0] }
+        : (scopePins.length > 1 ? { pincode: { $in: scopePins } } : {}))
+    };
     const updated = await CommissionModel.find(queryFilter).lean();
+    const scopeLabel = scopePins.length === 1
+      ? ` (${scopePins[0]})`
+      : (scopePins.length > 1 ? ` (${scopePins.length} pincodes)` : '');
     return res.json({
-      message: `Commissions updated for ${ctx.location.city}${cleanScopePin ? ` (${cleanScopePin})` : ''}.`,
+      message: `Commissions updated for ${ctx.location.city}${scopeLabel}.`,
       locationId: ctx.locationId,
       locationName: ctx.location.city,
-      pincode: cleanScopePin || null,
+      pincode: scopePins.length === 1 ? scopePins[0] : null,
+      pincodes: scopePins,
       commissions: updated,
       ...syncResult
     });

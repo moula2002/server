@@ -130,15 +130,38 @@ const aggregateGET = async (modelName, req, query = {}, populate = [], select = 
 
     const tenantResults = await Promise.all(aggregationPromises);
     let flattened = [];
-    const seenIds = new Set();
+    const seenById = new Map();
 
     const addUnique = (item) => {
       const idKey = item?._id ? String(item._id) : null;
-      if (idKey) {
-        if (seenIds.has(idKey)) return;
-        seenIds.add(idKey);
+      const locInfo = item?.location || (item?.locationId
+        ? { _id: item.locationId, city: item.locationName || '', name: item.locationName || '', state: '' }
+        : null);
+
+      if (idKey && seenById.has(idKey)) {
+        const existing = seenById.get(idKey);
+        if (locInfo && locInfo._id) {
+          if (!Array.isArray(existing.locations)) {
+            existing.locations = existing.location ? [existing.location] : [];
+          }
+          if (!existing.locations.some(l => String(l._id) === String(locInfo._id))) {
+            existing.locations.push(locInfo);
+          }
+          existing.branchNames = existing.locations.map(l => l.city).filter(Boolean);
+        }
+        return;
       }
-      flattened.push(item);
+
+      const normalizedItem = {
+        ...item,
+        locations: locInfo && locInfo._id ? [locInfo] : (Array.isArray(item.locations) ? item.locations : []),
+        branchNames: locInfo?.city ? [locInfo.city] : (Array.isArray(item.branchNames) ? item.branchNames : [])
+      };
+
+      if (idKey) {
+        seenById.set(idKey, normalizedItem);
+      }
+      flattened.push(normalizedItem);
     };
 
     tenantResults.flat().forEach(addUnique);
