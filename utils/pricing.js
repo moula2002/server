@@ -200,16 +200,32 @@ function checkCommissionCompatibility(productBasis, commissionRuleOrUnit) {
  * 5. Category ID + Compatible Unit Conversion (e.g. ton <-> kg)
  * 6. Category ID Fallback
  */
-function findCategoryCommission(commissions, categoryId, unit, measurementUnit = null, pincode = null) {
+function findCategoryCommission(commissions, categoryId, unit, measurementUnit = null, pincode = null, options = {}) {
   if (!commissions || !Array.isArray(commissions) || commissions.length === 0) return null;
   const targetCatId = getCatIdStr(categoryId);
   if (!targetCatId) return null;
 
   const targetUnit = normalizeUnit(unit);
   const targetMeasUnit = normalizeUnit(measurementUnit);
-  const targetPincode = (pincode || '').toString().trim().toLowerCase();
+  const rawPincode = pincode !== undefined && pincode !== null ? String(pincode).trim() : '';
+  const targetPincode = rawPincode.toLowerCase();
+  const hasExplicitPincode = Boolean(targetPincode && targetPincode !== 'all');
+  const strictPincode = options && typeof options === 'object' && options.strictPincode !== undefined
+    ? Boolean(options.strictPincode)
+    : hasExplicitPincode;
 
-  const catComms = commissions.filter(c => getCatIdStr(c.categoryId) === targetCatId);
+  // In strict pincode mode, missing/'All' pincode yields 0 commission
+  if (strictPincode && !hasExplicitPincode) {
+    return null;
+  }
+
+  const targetLocId = options?.locationId ? String(options.locationId) : null;
+  const catComms = commissions.filter(c => {
+    if (!c || c.commissionStatus === 'Inactive') return false;
+    if (getCatIdStr(c.categoryId) !== targetCatId) return false;
+    if (targetLocId && c.locationId && String(c.locationId) !== targetLocId) return false;
+    return true;
+  });
   if (catComms.length === 0) return null;
 
   let extractedUnit = targetUnit;
@@ -225,23 +241,24 @@ function findCategoryCommission(commissions, categoryId, unit, measurementUnit =
 
   for (const c of catComms) {
     const cUnit = normalizeUnit(c.unit);
-    const cPin = (c.pincode || 'all').toString().trim().toLowerCase();
+    const cPinRaw = (c.pincode !== undefined && c.pincode !== null ? String(c.pincode) : 'all').trim();
+    const cPin = cPinRaw.toLowerCase();
 
     const isExactUnit = targetUnit && cUnit === targetUnit;
     const isMeasMatch = targetMeasUnit && cUnit === targetMeasUnit;
     const isExtractedUnit = extractedUnit && cUnit === extractedUnit;
     const isConvertible = (targetMeasUnit || extractedUnit) && convertMeasurement(1, (targetMeasUnit || extractedUnit), cUnit) !== null;
 
-    const isPinMatch = targetPincode && targetPincode !== 'all' && cPin === targetPincode;
-    const isPinAll = !c.pincode || cPin === 'all';
+    const isPinMatch = hasExplicitPincode && cPin === targetPincode;
+    const isPinAll = !c.pincode || cPin === '' || cPin === 'all';
 
-    // Strict PIN Code Validation:
-    // If a specific PIN code is requested and a rule is defined for a DIFFERENT specific PIN code,
-    // it must NEVER be applied (prevents cross-PIN code commission leakage).
-    // When no PIN code is specified (e.g. Admin Products overview), prefer 'All' rules first
-    // and still allow pincode-specific rules as fallback so admin commission is visible.
-    if (targetPincode && targetPincode !== 'all' && !isPinMatch && !isPinAll) {
-      continue;
+    // Strict Pincode Isolation:
+    // - In strict mode (customer/pincode requests): ONLY exact matching pincode qualifies; NO 'All' fallback and NO other pincodes.
+    // - In non-strict mode (no pincode specified): pincode-specific rules must NEVER match or leak; only legacy 'All' rules qualify.
+    if (strictPincode) {
+      if (!isPinMatch) continue;
+    } else {
+      if (!isPinAll && !isPinMatch) continue;
     }
 
     let score = 0;
@@ -455,7 +472,7 @@ function calculateCustomerPrice(
  * Process a product payload (for create/update/recalculate), ensuring seller prices,
  * commissions, and customer prices are consistently calculated and structured.
  */
-function processProductPricing(payload, commissions = []) {
+function processProductPricing(payload, commissions = [], pincode = null, options = {}) {
   const categoryId = payload.categoryId;
   const packagingType = (payload.packagingType || payload.unit || 'BAG').trim();
   const unit = packagingType;
@@ -494,8 +511,12 @@ function processProductPricing(payload, commissions = []) {
 
   const priceBasis = payload.priceBasis || (payload.isPackagePrice !== undefined ? (payload.isPackagePrice ? 'per_package' : 'per_unit') : 'per_package');
 
-  const targetPincode = payload.pincode || payload.sellerPincode || payload.shippingPincode || null;
-  const adminRule = findCategoryCommission(commissions, categoryId, unit, measurementUnit, targetPincode);
+  const targetPincode = pincode || payload.pincode || payload.sellerPincode || payload.shippingPincode || null;
+  const findOpts = {
+    locationId: options?.locationId || payload.locationId || null,
+    ...(options?.strictPincode !== undefined ? { strictPincode: options.strictPincode } : {})
+  };
+  const adminRule = findCategoryCommission(commissions, categoryId, unit, measurementUnit, targetPincode, findOpts);
 
   let commissionType = 'flat';
   let commissionValue = 0;
@@ -796,7 +817,7 @@ function processProductPricing(payload, commissions = []) {
  * Ensures idempotent calculation: ALWAYS calculates customer price based on sellerPrice!
  * Never multiplies or inflates an already inflated price!
  */
-function applyCommission(product, commissions = [], pincode = null) {
+function applyCommission(product, commissions = [], pincode = null, options = {}) {
   if (!product) return product;
 
   const packagingType = (product.packagingType || product.unit || 'BAG').trim();
@@ -813,7 +834,11 @@ function applyCommission(product, commissions = [], pincode = null) {
   } else if (commissions && typeof commissions === 'object') {
     directRule = commissions;
   }
-  const adminRule = directRule || findCategoryCommission(ruleList, product.categoryId, unit, measurementUnit, pincode);
+  const findOpts = {
+    locationId: options?.locationId || product.locationId || null,
+    ...(options?.strictPincode !== undefined ? { strictPincode: options.strictPincode } : {})
+  };
+  const adminRule = directRule || findCategoryCommission(ruleList, product.categoryId, unit, measurementUnit, pincode, findOpts);
 
   let commissionType = 'flat';
   let commissionValue = 0;

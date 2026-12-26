@@ -243,4 +243,102 @@ const findDocAcrossTenants = async (modelName, id, req = null, condition = {}) =
   return null;
 };
 
-module.exports = { aggregateGET, getCentralConn, resolveLocationDbName, findDocAcrossTenants };
+/**
+ * Resolve a location input (ObjectId, dbName, name, or city) against central active locations
+ * and return { location, locationId, dbName, conn }.
+ */
+const resolveLocationContext = async (locationInput) => {
+  if (!locationInput) return null;
+  const raw = String(locationInput).trim();
+  const normalized = raw.toLowerCase();
+  if (!normalized || ['global', 'null', 'undefined', 'all'].includes(normalized)) {
+    return null;
+  }
+
+  const central = await getCentralConn();
+  const CentralLocation = central.models.Location || central.model('Location', require('../models/Location').schema);
+  const locations = await CentralLocation.find({ isActive: { $ne: false } }).lean();
+
+  const alias = normalized === 'bengaluru' || normalized === 'zudo-bengaluru'
+    ? 'zudo-bengaluru'
+    : (normalized === 'bangalore' || normalized === 'zudo-bangalore' ? 'zudo-bengaluru' : normalized);
+
+  let matchedLoc = null;
+  if (mongoose.Types.ObjectId.isValid(raw) && raw.length === 24) {
+    matchedLoc = locations.find(l => String(l._id) === raw) || null;
+  }
+  if (!matchedLoc) {
+    matchedLoc = locations.find((l) => {
+      const locDb = resolveLocationDbName(l);
+      const cityLower = String(l.city || '').trim().toLowerCase();
+      const citySlug = cityLower.replace(/\s+/g, '-');
+      const nameLower = String(l.name || '').trim().toLowerCase();
+      const rawDbLower = String(l.dbName || '').trim().toLowerCase();
+      return (
+        locDb === normalized ||
+        locDb === alias ||
+        rawDbLower === normalized ||
+        nameLower === normalized ||
+        cityLower === normalized ||
+        citySlug === normalized ||
+        `zudo-${citySlug}` === alias
+      );
+    }) || null;
+  }
+
+  if (!matchedLoc) return null;
+  const dbName = resolveLocationDbName(matchedLoc);
+  const conn = await connectDBByLocation(matchedLoc._id.toString(), dbName);
+  return {
+    location: matchedLoc,
+    locationId: String(matchedLoc._id),
+    dbName,
+    conn
+  };
+};
+
+/**
+ * Load active registered pincodes strictly for a specific location connection.
+ * Falls back to Location.pincode CSV only if the tenant Pincode collection has no records.
+ */
+const getActivePincodesForLocation = async (conn, locationDoc = null) => {
+  if (!conn) return { pincodes: [], codeSet: new Set() };
+  const PincodeSchema = require('../models/Pincode').schema;
+  const PincodeModel = conn.models.Pincode || conn.model('Pincode', PincodeSchema);
+
+  const activeDocs = await PincodeModel.find({ isActive: true }).lean();
+  const pincodes = [];
+  const codeSet = new Set();
+
+  for (const pc of activeDocs) {
+    const code = String(pc.code || '').trim();
+    if (code && !codeSet.has(code)) {
+      codeSet.add(code);
+      pincodes.push({ ...pc, code });
+    }
+  }
+
+  if (pincodes.length === 0) {
+    const totalCount = await PincodeModel.countDocuments();
+    if (totalCount === 0 && locationDoc?.pincode) {
+      const fallbackCodes = String(locationDoc.pincode).split(',').map(s => s.trim()).filter(Boolean);
+      for (const code of fallbackCodes) {
+        if (!codeSet.has(code)) {
+          codeSet.add(code);
+          pincodes.push({ code, locationId: locationDoc._id, isActive: true });
+        }
+      }
+    }
+  }
+
+  return { pincodes, codeSet };
+};
+
+module.exports = {
+  aggregateGET,
+  getCentralConn,
+  resolveLocationDbName,
+  findDocAcrossTenants,
+  resolveLocationContext,
+  getActivePincodesForLocation
+};

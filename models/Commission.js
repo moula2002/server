@@ -36,6 +36,15 @@ const commissionSchema = new mongoose.Schema({
   pincode: {
     type: String,
     default: 'All'
+  },
+  locationId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Location',
+    default: null
+  },
+  locationName: {
+    type: String,
+    default: null
   }
 }, { timestamps: true });
 

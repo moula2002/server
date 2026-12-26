@@ -532,6 +532,33 @@ router.post('/validate-cart', async (req, res) => {
   }
 });
 
+const resolveOrderLocationAndPincode = async (req, rawPincode) => {
+  const cleanPin = String(rawPincode || '').trim();
+  const { resolveLocationContext, getActivePincodesForLocation } = require('../utils/aggregator');
+  let ctx = null;
+  const rawLoc = (req.locationId && !req.isGlobalAccess) ? req.locationId : (req.db?.name || null);
+  if (rawLoc && !['global', 'all', 'null', 'undefined', 'zudodb'].includes(String(rawLoc).toLowerCase())) {
+    try {
+      ctx = await resolveLocationContext(rawLoc);
+    } catch (e) {}
+  }
+  const canonicalLocationId = ctx?.locationId || null;
+
+  if (!cleanPin || cleanPin.toLowerCase() === 'all') {
+    return { locationId: canonicalLocationId, validatedPincode: null };
+  }
+  try {
+    const targetConn = ctx?.conn || req.db || mongoose.connection;
+    const { codeSet } = await getActivePincodesForLocation(targetConn, ctx?.location || null);
+    return {
+      locationId: canonicalLocationId,
+      validatedPincode: (codeSet.size === 0 || codeSet.has(cleanPin)) ? cleanPin : null
+    };
+  } catch (e) {
+    return { locationId: canonicalLocationId, validatedPincode: cleanPin };
+  }
+};
+
 // @route   POST /api/orders
 // @desc    Create new order
 // @access  Private
@@ -678,6 +705,7 @@ const handleCreateOrder = async (req, res, options = {}) => {
       }
     }
 
+    const { locationId: orderLocationId, validatedPincode: validatedOrderPincode } = await resolveOrderLocationAndPincode(req, shippingAddress?.pincode);
     let calculatedTotal = 0;
     let calculatedTotalWithoutCommissions = 0;
     let totalGstCollected = 0;
@@ -703,9 +731,12 @@ const handleCreateOrder = async (req, res, options = {}) => {
       const productData = validatedProducts.get(pId);
       if (productData) {
         gstPercent = productData.gstPercent || 0;
-        // Apply commission price inflation dynamically
+        // Apply commission price inflation dynamically using strictly validated pincode
         const pDataObj = productData.toObject();
-        enrichedProduct = applyCommission(pDataObj, commissions, shippingAddress?.pincode);
+        enrichedProduct = applyCommission(pDataObj, commissions, validatedOrderPincode, {
+          strictPincode: true,
+          locationId: orderLocationId
+        });
 
         name = name || enrichedProduct.name;
         image = image || enrichedProduct.imageUrl || enrichedProduct.image;
@@ -802,9 +833,12 @@ const handleCreateOrder = async (req, res, options = {}) => {
       const itemStock = rawBasePriceObj?.stock !== undefined ? rawBasePriceObj.stock : (productData?.stock || 0);
       const itemVariantId = (basePriceObj && basePriceObj !== enrichedProduct) ? (basePriceObj._id || null) : null;
 
-      const commRule = productData ? findCategoryCommission(commissions, productData.categoryId, itemPackagingType, itemMeasurementBasis, shippingAddress?.pincode) : null;
-      const commType = commRule?.commissionType || rawBasePriceObj?.commissionType || enrichedProduct?.commissionType || 'flat';
-      const commVal = commRule ? commRule.commissionValue : (rawBasePriceObj?.commissionValue ?? enrichedProduct?.commissionValue ?? 0);
+      const commRule = productData ? findCategoryCommission(commissions, productData.categoryId, itemPackagingType, itemMeasurementBasis, validatedOrderPincode, {
+        strictPincode: true,
+        locationId: orderLocationId
+      }) : null;
+      const commType = commRule ? (commRule.commissionType || 'flat') : 'flat';
+      const commVal = commRule ? (Number(commRule.commissionValue) || 0) : 0;
       const commUnit = commRule?.unit || itemMeasurementBasis;
 
       const breakdown = calculatePricingBreakdown({
@@ -2710,6 +2744,7 @@ router.post('/admin/create', protect, async (req, res) => {
       }
     }
 
+    const { locationId: adminOrderLocationId, validatedPincode: validatedAdminOrderPincode } = await resolveOrderLocationAndPincode(req, shippingAddress?.pincode);
     let calculatedTotal = 0;
     let calculatedTotalWithoutCommissions = 0;
     let totalGstCollected = 0;
@@ -2725,7 +2760,10 @@ router.post('/admin/create', protect, async (req, res) => {
       }
 
       const pDataObj = productData.toObject ? productData.toObject() : productData;
-      const enrichedProduct = applyCommission(pDataObj, commissions, shippingAddress?.pincode);
+      const enrichedProduct = applyCommission(pDataObj, commissions, validatedAdminOrderPincode, {
+        strictPincode: true,
+        locationId: adminOrderLocationId
+      });
 
       let basePriceObj = enrichedProduct;
       let rawBasePriceObj = pDataObj;
@@ -2802,9 +2840,12 @@ router.post('/admin/create', protect, async (req, res) => {
         1
       );
 
-      const commRule = productData ? findCategoryCommission(commissions, productData.categoryId, itemPackagingType, itemMeasurementBasis, shippingAddress?.pincode) : null;
-      const commType = commRule?.commissionType || rawBasePriceObj?.commissionType || basePriceObj.commissionType || enrichedProduct?.commissionType || 'flat';
-      const commVal = commRule ? commRule.commissionValue : (rawBasePriceObj?.commissionValue ?? basePriceObj.commissionValue ?? enrichedProduct?.commissionValue ?? 0);
+      const commRule = productData ? findCategoryCommission(commissions, productData.categoryId, itemPackagingType, itemMeasurementBasis, validatedAdminOrderPincode, {
+        strictPincode: true,
+        locationId: adminOrderLocationId
+      }) : null;
+      const commType = commRule ? (commRule.commissionType || 'flat') : 'flat';
+      const commVal = commRule ? (Number(commRule.commissionValue) || 0) : 0;
       const commUnit = commRule?.unit || itemMeasurementBasis;
 
       const breakdown = calculatePricingBreakdown({
@@ -3002,6 +3043,7 @@ router.put('/admin/:id/items', protect, async (req, res) => {
       const targetUser = await UserModel.findById(order.userId);
       const userRole = targetUser ? targetUser.role : 'b2c';
 
+      const { locationId: editOrderLocationId, validatedPincode: validatedEditOrderPincode } = await resolveOrderLocationAndPincode(req, order.shippingAddress?.pincode);
       let calculatedTotal = 0;
       let calculatedTotalWithoutCommissions = 0;
       let totalGstCollected = 0;
@@ -3023,7 +3065,10 @@ router.put('/admin/:id/items', protect, async (req, res) => {
         item.quantity = qty;
 
         const pDataObj = productData.toObject ? productData.toObject() : productData;
-        const enrichedProduct = applyCommission(pDataObj, commissions, order.shippingAddress?.pincode);
+        const enrichedProduct = applyCommission(pDataObj, commissions, validatedEditOrderPincode, {
+          strictPincode: true,
+          locationId: editOrderLocationId
+        });
 
         let basePriceObj = enrichedProduct;
         let rawBasePriceObj = pDataObj;
@@ -3106,9 +3151,12 @@ router.put('/admin/:id/items', protect, async (req, res) => {
         const itemPackagingType = rawBasePriceObj?.packagingType || productData?.packagingType || productData?.unit || 'BAG';
         const itemMeasurementBasis = rawBasePriceObj?.measurementBasis || rawBasePriceObj?.measurementUnit || productData?.measurementBasis || productData?.measurementUnit || 'KG';
         const itemPriceBasis = rawBasePriceObj?.priceBasis || productData?.priceBasis || (rawBasePriceObj?.isPackagePrice ? 'per_package' : 'per_unit');
-        const commRule = findCategoryCommission(commissions, productData.categoryId, itemPackagingType, itemMeasurementBasis, order.shippingAddress?.pincode);
-        const commType = commRule?.commissionType || rawBasePriceObj?.commissionType || basePriceObj.commissionType || enrichedProduct?.commissionType || 'flat';
-        const commVal = commRule ? commRule.commissionValue : (rawBasePriceObj?.commissionValue ?? basePriceObj.commissionValue ?? enrichedProduct?.commissionValue ?? 0);
+        const commRule = findCategoryCommission(commissions, productData.categoryId, itemPackagingType, itemMeasurementBasis, validatedEditOrderPincode, {
+          strictPincode: true,
+          locationId: editOrderLocationId
+        });
+        const commType = commRule ? (commRule.commissionType || 'flat') : 'flat';
+        const commVal = commRule ? (Number(commRule.commissionValue) || 0) : 0;
         const commUnit = commRule?.unit || itemMeasurementBasis;
 
         const targetUnitSize = extractUnitSize(

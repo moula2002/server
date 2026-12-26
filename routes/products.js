@@ -171,7 +171,7 @@ async function loadCommissionsFromConnection(connection) {
 
 // Helper: Re-calculate all products with current commission rules (including resetting to 0 when rules are deleted)
 async function applyCommissionToAllProducts(req, options = {}) {
-  const { categoryId = null } = options || {};
+  const { categoryId = null, connection = null, locationDoc = null } = options || {};
   let totalUpdated = 0;
 
   const normalizeObjId = (val) => {
@@ -198,7 +198,7 @@ async function applyCommissionToAllProducts(req, options = {}) {
     return false;
   };
 
-  const updateProductList = async (ProductModel, commissions = [], filterCatId = null) => {
+  const updateProductList = async (ProductModel, commissions = [], filterCatId = null, locId = null) => {
     if (!ProductModel) return 0;
     const catIdStr = filterCatId ? String(filterCatId) : null;
     const catObjId = catIdStr && mongoose.Types.ObjectId.isValid(catIdStr) ? new mongoose.Types.ObjectId(catIdStr) : null;
@@ -209,7 +209,8 @@ async function applyCommissionToAllProducts(req, options = {}) {
     const products = await ProductModel.find(findQuery).lean();
     let count = 0;
     for (const p of products) {
-      const updated = applyCommission(p, commissions);
+      // Stored Product documents reflect base pricing (strictPincode: false prevents leaking one pincode's rule to all pincodes)
+      const updated = applyCommission(p, commissions, null, { strictPincode: false, locationId: locId || p.locationId || null });
       const changed =
         Number(updated.price) !== Number(p.price) ||
         Number(updated.b2bPrice) !== Number(p.b2bPrice) ||
@@ -272,7 +273,11 @@ async function applyCommissionToAllProducts(req, options = {}) {
     return count;
   };
 
-  if (!req.locationId) {
+  if (connection) {
+    const ScopedProduct = connection.models.Product || connection.model('Product', require('../models/Product').schema);
+    const dbCommissions = await loadCommissionsFromConnection(connection);
+    totalUpdated += await updateProductList(ScopedProduct, dbCommissions, categoryId, locationDoc?._id || null);
+  } else if (!req.locationId) {
     try {
       const { getCentralConn, resolveLocationDbName } = require('../utils/aggregator');
       const centralConn = await getCentralConn();
@@ -284,21 +289,21 @@ async function applyCommissionToAllProducts(req, options = {}) {
         try {
           const { connectDBByLocation } = require('../utils/db_manager');
           const dbName = resolveLocationDbName(loc);
-          const connection = await connectDBByLocation(loc._id.toString(), dbName);
-          if (connection?.name) queriedDbNames.add(connection.name);
+          const conn = await connectDBByLocation(loc._id.toString(), dbName);
+          if (conn?.name) queriedDbNames.add(conn.name);
 
-          const TenantProduct = connection.models.Product || connection.model('Product', require('../models/Product').schema);
+          const TenantProduct = conn.models.Product || conn.model('Product', require('../models/Product').schema);
           if (categoryId) {
             const catIdStr = normalizeObjId(categoryId);
             const catObjId = mongoose.Types.ObjectId.isValid(catIdStr) ? new mongoose.Types.ObjectId(catIdStr) : null;
-            const TenantCategory = connection.models.Category || connection.model('Category', require('../models/Category').schema);
+            const TenantCategory = conn.models.Category || conn.model('Category', require('../models/Category').schema);
             const hasCat = await TenantCategory.exists({ _id: catObjId || catIdStr });
             const hasProd = await TenantProduct.exists({ $or: [{ categoryId: catIdStr }, ...(catObjId ? [{ categoryId: catObjId }] : [])] });
             if (!hasCat && !hasProd) continue;
           }
 
-          const dbCommissions = await loadCommissionsFromConnection(connection);
-          totalUpdated += await updateProductList(TenantProduct, dbCommissions, categoryId);
+          const dbCommissions = await loadCommissionsFromConnection(conn);
+          totalUpdated += await updateProductList(TenantProduct, dbCommissions, categoryId, loc._id);
         } catch (e) {
           console.error(`Failed to update products for tenant ${loc.city}:`, e.message);
         }
@@ -319,7 +324,7 @@ async function applyCommissionToAllProducts(req, options = {}) {
           }
           if (shouldCheckDefault) {
             const defaultComms = await loadCommissionsFromConnection(mongoose.connection);
-            totalUpdated += await updateProductList(DefaultProduct, defaultComms, categoryId);
+            totalUpdated += await updateProductList(DefaultProduct, defaultComms, categoryId, null);
           }
         } catch (defErr) {
           console.error('Failed to update products for default DB:', defErr.message);
@@ -331,7 +336,7 @@ async function applyCommissionToAllProducts(req, options = {}) {
   } else {
     const commissions = await loadCommissions(req);
     const { Product } = getModels(req);
-    totalUpdated += await updateProductList(Product, commissions, categoryId);
+    totalUpdated += await updateProductList(Product, commissions, categoryId, req.locationId || null);
   }
 
   return { updatedCount: totalUpdated, logs: [`Applied commissions to ${totalUpdated} products.`] };
@@ -371,6 +376,74 @@ const upload = multer({
   }
 });
 
+// Helper: Resolve validated Location & Pincode context for strict pincode-based commission pricing
+const resolveProductRequestContext = async (req, overrideConn = null, overrideLocation = null) => {
+  const { resolveLocationContext, getActivePincodesForLocation } = require('../utils/aggregator');
+
+  let decoded = null;
+  let isAdmin = false;
+  if (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
+    try {
+      const jwt = require('jsonwebtoken');
+      const token = req.headers.authorization.split(' ')[1];
+      decoded = jwt.verify(token, process.env.JWT_SECRET);
+      if (decoded && decoded.id) {
+        const Admin = require('../models/Admin');
+        const adminAcc = await Admin.findById(decoded.id);
+        if (adminAcc) isAdmin = true;
+      }
+    } catch (e) {}
+  }
+
+  let ctx = null;
+  const rawLoc = overrideLocation
+    ? (overrideLocation._id || overrideLocation)
+    : ((req.locationId && !req.isGlobalAccess) ? req.locationId : (req.query.locationId || req.body?.locationId || overrideConn?.name || null));
+
+  if (rawLoc && !['global', 'all', 'null', 'undefined', 'zudodb'].includes(String(rawLoc).toLowerCase())) {
+    ctx = await resolveLocationContext(rawLoc);
+  }
+
+  const resolvedConn = overrideConn || ctx?.conn || req.db || mongoose.connection;
+  const resolvedLocation = ctx?.location || overrideLocation || null;
+  const canonicalLocationId = ctx?.locationId || (overrideLocation?._id ? String(overrideLocation._id) : null);
+
+  let rawPin = req.headers['x-pincode'] || req.query.pincode || req.body?.pincode || '';
+  rawPin = String(rawPin || '').trim();
+
+  if (!rawPin && !isAdmin && decoded?.id && resolvedConn) {
+    try {
+      const UserModel = resolvedConn.models?.User || resolvedConn.model('User', require('../models/User').schema);
+      const userDoc = await UserModel.findById(decoded.id).select('pincode b2bDeliveryAddress savedAddresses').lean();
+      if (userDoc) {
+        const defAddr = Array.isArray(userDoc.savedAddresses)
+          ? (userDoc.savedAddresses.find(a => a?.isDefault) || userDoc.savedAddresses[0])
+          : null;
+        rawPin = String(userDoc.b2bDeliveryAddress?.pincode || userDoc.pincode || defAddr?.pincode || '').trim();
+      }
+    } catch (e) {}
+  }
+
+  let validatedPincode = null;
+  if (rawPin && rawPin.toLowerCase() !== 'all') {
+    const { codeSet } = await getActivePincodesForLocation(resolvedConn, resolvedLocation);
+    if (codeSet.size === 0 || codeSet.has(rawPin)) {
+      validatedPincode = rawPin;
+    }
+  }
+
+  return {
+    decoded,
+    isAdmin,
+    ctx,
+    locationId: canonicalLocationId,
+    conn: resolvedConn,
+    location: resolvedLocation,
+    rawPin,
+    validatedPincode
+  };
+};
+
 // @route   GET /api/products
 // @desc    Get all products
 const listProducts = async (req, res, localOnly = false) => {
@@ -378,22 +451,11 @@ const listProducts = async (req, res, localOnly = false) => {
   fs.appendFileSync('debug-products.txt', `[DEBUG-PRODUCTS] GET /api/products hit! locationId: ${req.locationId}, dbName: ${req.dbName}\n`);
   try {
     let productsWithSeller = [];
-    const commissions = await loadCommissions(req);
-
-    // Check if request is from an authenticated admin
-    let isAdmin = false;
-    if (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
-      try {
-        const jwt = require('jsonwebtoken');
-        const token = req.headers.authorization.split(' ')[1];
-        const decoded = jwt.verify(token, process.env.JWT_SECRET);
-        if (decoded && decoded.id) {
-          const Admin = require('../models/Admin');
-          const adminAcc = await Admin.findById(decoded.id);
-          if (adminAcc) isAdmin = true;
-        }
-      } catch (e) {}
-    }
+    const reqCtx = await resolveProductRequestContext(req);
+    const { isAdmin, ctx, rawPin, validatedPincode } = reqCtx;
+    const commissions = ctx
+      ? await loadCommissionsFromConnection(ctx.conn)
+      : await loadCommissions(req);
 
     const filter = {};
     if (req.portal === 'B2B') filter.b2b = { $exists: true, $not: { $size: 0 } };
@@ -412,24 +474,29 @@ const listProducts = async (req, res, localOnly = false) => {
       ];
     }
 
-    if (!req.locationId && !localOnly) {
+    if (!req.locationId && !ctx && !localOnly) {
       // Global Access - Aggregate from all active tenant databases!
-      const { aggregateGET } = require('../utils/aggregator');
+      const { aggregateGET, getActivePincodesForLocation, resolveLocationDbName } = require('../utils/aggregator');
+      const { connectDBByLocation } = require('../utils/db_manager');
       const products = await aggregateGET('Product', req, filter, ['categoryId', 'subCategoryId']);
+      const pinCodeSetCache = new Map();
 
       productsWithSeller = await Promise.all(products.map(async (p) => {
         let enriched = { ...p, sellerName: 'Zudo Official' };
+        let productTenantConn = null;
+        if (p.locationId) {
+          try {
+            const dbName = resolveLocationDbName(p.location || { city: p.locationName });
+            productTenantConn = await connectDBByLocation(p.locationId.toString(), dbName);
+          } catch (e) {}
+        }
         if (p.sellerId) {
           try {
             let TargetSeller = require('../models/Seller');
             let TargetUser = require('../models/User');
-            if (p.locationId) {
-              const { connectDBByLocation } = require('../utils/db_manager');
-              const { resolveLocationDbName } = require('../utils/aggregator');
-              const dbName = resolveLocationDbName(p.location || { city: p.locationName });
-              const tenantConn = await connectDBByLocation(p.locationId.toString(), dbName);
-              TargetSeller = tenantConn.models.Seller || tenantConn.model('Seller', require('../models/Seller').schema);
-              TargetUser = tenantConn.models.User || tenantConn.model('User', require('../models/User').schema);
+            if (productTenantConn) {
+              TargetSeller = productTenantConn.models.Seller || productTenantConn.model('Seller', require('../models/Seller').schema);
+              TargetUser = productTenantConn.models.User || productTenantConn.model('User', require('../models/User').schema);
             }
 
             let seller = await TargetSeller.findById(p.sellerId).select('businessName storeName name gstNumber panNumber');
@@ -456,13 +523,37 @@ const listProducts = async (req, res, localOnly = false) => {
             console.error('Error fetching seller in global access:', e);
           }
         }
+
+        let effectivePin = null;
+        if (rawPin && rawPin.toLowerCase() !== 'all') {
+          const cacheKey = p.locationId ? String(p.locationId) : 'default';
+          if (!pinCodeSetCache.has(cacheKey)) {
+            const pinInfo = await getActivePincodesForLocation(productTenantConn || mongoose.connection, p.location || null);
+            pinCodeSetCache.set(cacheKey, pinInfo.codeSet);
+          }
+          const codeSet = pinCodeSetCache.get(cacheKey);
+          if (codeSet.size === 0 || codeSet.has(rawPin)) {
+            effectivePin = rawPin;
+          }
+        }
+
         const prodComms = p.locationId
           ? commissions.filter(c => !c.locationId || String(c.locationId) === String(p.locationId))
           : commissions;
-        return applyCommission(enriched, prodComms);
+        return applyCommission(enriched, prodComms, effectivePin, {
+          strictPincode: true,
+          locationId: p.locationId || null
+        });
       }));
     } else {
-      const { Product, Seller, User } = getModels(req);
+      const targetModels = ctx
+        ? {
+            Product: ctx.conn.models.Product || ctx.conn.model('Product', require('../models/Product').schema),
+            Seller: ctx.conn.models.Seller || ctx.conn.model('Seller', require('../models/Seller').schema),
+            User: ctx.conn.models.User || ctx.conn.model('User', require('../models/User').schema)
+          }
+        : getModels(req);
+      const { Product, Seller, User } = targetModels;
       const products = await Product.find(filter)
         .populate('categoryId')
         .populate('subCategoryId')
@@ -470,6 +561,7 @@ const listProducts = async (req, res, localOnly = false) => {
 
       fs.appendFileSync('debug-products.txt', `[DEBUG-PRODUCTS] DB: ${Product.db ? Product.db.name : 'unknown'}, Collection: ${Product.collection.collectionName}, Count: ${products.length}\n`);
 
+      const activeLocId = reqCtx.locationId || ctx?.locationId || null;
       productsWithSeller = await Promise.all(products.map(async (p) => {
         let enriched = { ...p, sellerName: 'Zudo Official' };
 
@@ -477,7 +569,7 @@ const listProducts = async (req, res, localOnly = false) => {
           try {
             let seller = await Seller.findById(p.sellerId).select('businessName storeName name gstNumber panNumber');
             if (!seller) {
-              const db = mongoose.connection.db;
+              const db = Product.db || mongoose.connection.db;
               const sellerCollection = db.collection('sellers');
               seller = await sellerCollection.findOne({
                 _id: p.sellerId instanceof mongoose.Types.ObjectId ? p.sellerId : new mongoose.Types.ObjectId(p.sellerId)
@@ -506,10 +598,13 @@ const listProducts = async (req, res, localOnly = false) => {
             console.error('Error fetching seller for product:', e);
           }
         }
-        const prodComms = p.locationId
-          ? commissions.filter(c => !c.locationId || String(c.locationId) === String(p.locationId))
+        const prodComms = activeLocId
+          ? commissions.filter(c => !c.locationId || String(c.locationId) === String(activeLocId))
           : commissions;
-        return applyCommission(enriched, prodComms);
+        return applyCommission(enriched, prodComms, validatedPincode, {
+          strictPincode: true,
+          locationId: activeLocId
+        });
       }));
     }
 
@@ -1317,8 +1412,18 @@ router.post(['/calculate-pricing', '/calculate-price'], async (req, res) => {
         }
       }
 
-      const commissions = await loadCommissions(req);
-      const rule = findCategoryCommission(commissions, product.categoryId, targetPackagingType, targetMeasurementBasis, pincode);
+      const reqCtx = await resolveProductRequestContext(req, product.locationId ? null : req.db, null);
+      const commissions = reqCtx.ctx
+        ? await loadCommissionsFromConnection(reqCtx.ctx.conn)
+        : await loadCommissions(req);
+      const rule = findCategoryCommission(
+        commissions,
+        product.categoryId,
+        targetPackagingType,
+        targetMeasurementBasis,
+        reqCtx.validatedPincode,
+        { strictPincode: true, locationId: reqCtx.ctx?.locationId || req.locationId || product.locationId || null }
+      );
 
       const commType = rule?.commissionType || 'flat';
       const commVal = rule ? (Number(rule.commissionValue) || 0) : 0;
@@ -1410,13 +1515,17 @@ router.get('/:id/pricing', async (req, res) => {
     const variantSize = req.query.variantSize || null;
     const stock = getProductAvailableStock(product, variantSize, isB2B ? 'b2b' : 'b2c');
 
-    const commissions = await loadCommissions(req);
+    const reqCtx = await resolveProductRequestContext(req);
+    const commissions = reqCtx.ctx
+      ? await loadCommissionsFromConnection(reqCtx.ctx.conn)
+      : await loadCommissions(req);
     const rule = findCategoryCommission(
       commissions,
       product.categoryId,
       product.packagingType || product.unit,
       product.measurementBasis || product.measurementUnit,
-      req.query.pincode
+      reqCtx.validatedPincode,
+      { strictPincode: true, locationId: reqCtx.ctx?.locationId || req.locationId || product.locationId || null }
     );
 
     const commType = rule?.commissionType || 'flat';
@@ -1462,40 +1571,32 @@ router.get('/:id', async (req, res) => {
       return res.status(400).json({ message: 'Invalid product ID' });
     }
 
-    const { Product } = getModels(req);
+    let productConn = null;
+    let { Product } = getModels(req);
     let product = await Product.findById(id)
       .populate('categoryId')
       .populate('subCategoryId')
       .lean();
+    if (product) {
+      productConn = Product.db || req.db || mongoose.connection;
+    }
 
     // Cross-tenant fallback lookup if not found in current scoped tenant DB
     if (!product) {
       const crossTenant = await findProductAcrossTenants(id, req, true);
       if (crossTenant) {
         product = crossTenant.product;
+        productConn = crossTenant.conn;
       }
     }
 
     if (!product) return res.status(404).json({ message: 'Product not found' });
 
-    let isAdmin = false;
+    const reqCtx = await resolveProductRequestContext(req, productConn, product.locationId || null);
+    let isAdmin = reqCtx.isAdmin;
     let isSellerOwner = false;
-    if (req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
-      try {
-        const jwt = require('jsonwebtoken');
-        const token = req.headers.authorization.split(' ')[1];
-        const decoded = jwt.verify(token, process.env.JWT_SECRET);
-        if (decoded && decoded.id) {
-          const Admin = require('../models/Admin');
-          const adminAcc = await Admin.findById(decoded.id);
-          if (adminAcc) isAdmin = true;
-
-          // Check if the requester is the seller who owns this product
-          if (product.sellerId && String(product.sellerId) === String(decoded.id)) {
-            isSellerOwner = true;
-          }
-        }
-      } catch (e) {}
+    if (reqCtx.decoded?.id && product.sellerId && String(product.sellerId) === String(reqCtx.decoded.id)) {
+      isSellerOwner = true;
     }
 
     if (!isAdmin && !isSellerOwner && product.isProductVisible === false) {
@@ -1507,11 +1608,12 @@ router.get('/:id', async (req, res) => {
 
     if (product.sellerId) {
       try {
-        const { Seller, User } = getModels(req);
+        const ScopedSeller = productConn?.models?.Seller || getModels(req).Seller;
+        const ScopedUser = productConn?.models?.User || getModels(req).User;
 
-        let seller = await Seller.findById(product.sellerId).select('businessName storeName name gstNumber panNumber');
+        let seller = await ScopedSeller.findById(product.sellerId).select('businessName storeName name gstNumber panNumber');
         if (!seller) {
-          seller = await User.findById(product.sellerId).select('businessName name gstNumber');
+          seller = await ScopedUser.findById(product.sellerId).select('businessName name gstNumber');
         }
 
         if (seller) {
@@ -1530,9 +1632,14 @@ router.get('/:id', async (req, res) => {
     product.sellerName = sellerName;
     product.sellerGstNumber = sellerGstNumber;
 
-    // Apply commission price inflation
-    const commissions = await loadCommissions(req);
-    const enriched = applyCommission(product, commissions);
+    // Apply commission strictly matching the validated location & pincode (0 if unmatched/missing)
+    const commissions = productConn
+      ? await loadCommissionsFromConnection(productConn)
+      : await loadCommissions(req);
+    const enriched = applyCommission(product, commissions, reqCtx.validatedPincode, {
+      strictPincode: true,
+      locationId: product.locationId || reqCtx.locationId || null
+    });
 
     res.json(enriched);
   } catch (error) {
