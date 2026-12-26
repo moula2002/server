@@ -480,6 +480,43 @@ const listProducts = async (req, res, localOnly = false) => {
       const { connectDBByLocation } = require('../utils/db_manager');
       const products = await aggregateGET('Product', req, filter, ['categoryId', 'subCategoryId']);
       const pinCodeSetCache = new Map();
+      const tenantSellerMapCache = new Map();
+
+      // Batch seller lookups per tenant DB to avoid N+1 DB queries
+      const sellersByDbKey = new Map();
+      for (const p of products) {
+        if (!p.sellerId) continue;
+        const dbKey = p.locationId ? String(p.locationId) : 'default';
+        if (!sellersByDbKey.has(dbKey)) sellersByDbKey.set(dbKey, { loc: p.location, city: p.locationName, ids: new Set() });
+        sellersByDbKey.get(dbKey).ids.add(String(p.sellerId));
+      }
+
+      for (const [dbKey, info] of sellersByDbKey.entries()) {
+        const sMap = new Map();
+        try {
+          let tenantConn = mongoose.connection;
+          if (dbKey !== 'default') {
+            const dbName = resolveLocationDbName(info.loc || { city: info.city });
+            tenantConn = await connectDBByLocation(dbKey, dbName);
+          }
+          const validObjIds = Array.from(info.ids)
+            .filter(id => mongoose.Types.ObjectId.isValid(id))
+            .map(id => new mongoose.Types.ObjectId(id));
+          if (validObjIds.length > 0) {
+            const TargetSeller = tenantConn.models.Seller || tenantConn.model('Seller', require('../models/Seller').schema);
+            const TargetUser = tenantConn.models.User || tenantConn.model('User', require('../models/User').schema);
+            const [sDocs, uDocs] = await Promise.all([
+              TargetSeller.find({ _id: { $in: validObjIds } }).select('businessName storeName name gstNumber panNumber isProductVisible').lean(),
+              TargetUser.find({ _id: { $in: validObjIds } }).select('businessName name gstNumber').lean()
+            ]);
+            uDocs.forEach(u => sMap.set(String(u._id), u));
+            sDocs.forEach(s => sMap.set(String(s._id), s));
+          }
+        } catch (e) {
+          console.error('Error batch fetching sellers in global access:', e);
+        }
+        tenantSellerMapCache.set(dbKey, sMap);
+      }
 
       productsWithSeller = await Promise.all(products.map(async (p) => {
         let enriched = { ...p, sellerName: 'Zudo Official' };
@@ -491,36 +528,23 @@ const listProducts = async (req, res, localOnly = false) => {
           } catch (e) {}
         }
         if (p.sellerId) {
-          try {
-            let TargetSeller = require('../models/Seller');
-            let TargetUser = require('../models/User');
-            if (productTenantConn) {
-              TargetSeller = productTenantConn.models.Seller || productTenantConn.model('Seller', require('../models/Seller').schema);
-              TargetUser = productTenantConn.models.User || productTenantConn.model('User', require('../models/User').schema);
-            }
-
-            let seller = await TargetSeller.findById(p.sellerId).select('businessName storeName name gstNumber panNumber');
-            if (!seller) {
-              seller = await TargetUser.findById(p.sellerId).select('businessName name gstNumber');
-            }
-
-            if (seller) {
-              const sName = seller.businessName || seller.storeName || seller.name || 'Zudo Official';
-              const sGst = seller.gstNumber || null;
-              enriched = {
-                ...p,
-                sellerName: sName,
-                sellerGstNumber: sGst,
-                sellerId: {
-                  _id: p.sellerId,
-                  businessName: sName,
-                  name: seller.name,
-                  gstNumber: sGst
-                }
-              };
-            }
-          } catch (e) {
-            console.error('Error fetching seller in global access:', e);
+          const dbKey = p.locationId ? String(p.locationId) : 'default';
+          const seller = tenantSellerMapCache.get(dbKey)?.get(String(p.sellerId));
+          if (seller) {
+            const sName = seller.businessName || seller.storeName || seller.name || 'Zudo Official';
+            const sGst = seller.gstNumber || null;
+            enriched = {
+              ...p,
+              sellerName: sName,
+              sellerGstNumber: sGst,
+              sellerId: {
+                _id: p.sellerId,
+                businessName: sName,
+                name: seller.name,
+                gstNumber: sGst,
+                isProductVisible: seller.isProductVisible
+              }
+            };
           }
         }
 
@@ -561,41 +585,48 @@ const listProducts = async (req, res, localOnly = false) => {
 
       fs.appendFileSync('debug-products.txt', `[DEBUG-PRODUCTS] DB: ${Product.db ? Product.db.name : 'unknown'}, Collection: ${Product.collection.collectionName}, Count: ${products.length}\n`);
 
+      // Batch seller lookup to avoid N+1 DB roundtrips
+      const sellerMap = new Map();
+      const uniqueSellerObjIds = Array.from(new Set(products.map(p => p.sellerId ? String(p.sellerId) : '').filter(id => mongoose.Types.ObjectId.isValid(id))))
+        .map(id => new mongoose.Types.ObjectId(id));
+
+      if (uniqueSellerObjIds.length > 0) {
+        try {
+          const db = Product.db || mongoose.connection.db;
+          const [sDocs, rawSellers, uDocs] = await Promise.all([
+            Seller.find({ _id: { $in: uniqueSellerObjIds } }).select('businessName storeName name gstNumber panNumber isProductVisible').lean(),
+            db.collection('sellers').find({ _id: { $in: uniqueSellerObjIds } }).toArray(),
+            User.find({ _id: { $in: uniqueSellerObjIds } }).select('businessName name gstNumber').lean()
+          ]);
+          uDocs.forEach(u => sellerMap.set(String(u._id), u));
+          rawSellers.forEach(s => sellerMap.set(String(s._id), s));
+          sDocs.forEach(s => sellerMap.set(String(s._id), s));
+        } catch (e) {
+          console.error('Error batch fetching sellers for products:', e);
+        }
+      }
+
       const activeLocId = reqCtx.locationId || ctx?.locationId || null;
-      productsWithSeller = await Promise.all(products.map(async (p) => {
+      productsWithSeller = products.map((p) => {
         let enriched = { ...p, sellerName: 'Zudo Official' };
 
         if (p.sellerId) {
-          try {
-            let seller = await Seller.findById(p.sellerId).select('businessName storeName name gstNumber panNumber');
-            if (!seller) {
-              const db = Product.db || mongoose.connection.db;
-              const sellerCollection = db.collection('sellers');
-              seller = await sellerCollection.findOne({
-                _id: p.sellerId instanceof mongoose.Types.ObjectId ? p.sellerId : new mongoose.Types.ObjectId(p.sellerId)
-              });
-            }
-            if (!seller) {
-              seller = await User.findById(p.sellerId).select('businessName name gstNumber');
-            }
-
-            if (seller) {
-              const sName = seller.businessName || seller.storeName || seller.name || 'Zudo Official';
-              const sGst = seller.gstNumber || null;
-              enriched = {
-                ...p,
-                sellerName: sName,
-                sellerGstNumber: sGst,
-                sellerId: {
-                  _id: p.sellerId,
-                  businessName: sName,
-                  name: seller.name,
-                  gstNumber: sGst
-                }
-              };
-            }
-          } catch (e) {
-            console.error('Error fetching seller for product:', e);
+          const seller = sellerMap.get(String(p.sellerId));
+          if (seller) {
+            const sName = seller.businessName || seller.storeName || seller.name || 'Zudo Official';
+            const sGst = seller.gstNumber || null;
+            enriched = {
+              ...p,
+              sellerName: sName,
+              sellerGstNumber: sGst,
+              sellerId: {
+                _id: p.sellerId,
+                businessName: sName,
+                name: seller.name,
+                gstNumber: sGst,
+                isProductVisible: seller.isProductVisible
+              }
+            };
           }
         }
         const prodComms = activeLocId
@@ -623,7 +654,7 @@ const listProducts = async (req, res, localOnly = false) => {
           };
         }
         return priced;
-      }));
+      });
     }
 
     if (!isAdmin) {
