@@ -1305,14 +1305,9 @@ router.post('/cash-collector-login', async (req, res) => {
     // Fallback: search across active tenant DBs if not found and no explicit location was set
     if (!collector && !req.locationId && !req.body?.locationId) {
       try {
-        const URI = process.env.MONGODB_URI;
-        const lastSlash = URI.lastIndexOf('/');
-        const lastQ = URI.indexOf('?', lastSlash);
-        const CENTRAL_URI = URI.substring(0, lastSlash + 1) + 'zudo-central' + (lastQ !== -1 ? URI.substring(lastQ) : '');
-        const centralConn = await mongoose.createConnection(CENTRAL_URI).asPromise();
+        const centralConn = await getCentralConn();
         const LocModel = centralConn.models.Location || centralConn.model('Location', require('../models/Location').schema);
         const locations = await LocModel.find({ isActive: true }).lean();
-        await centralConn.close().catch(() => {});
 
         for (const loc of locations) {
           const cityClean = loc.city.toLowerCase().replace(/\s+/g, '-');

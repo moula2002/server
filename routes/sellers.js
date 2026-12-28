@@ -384,17 +384,11 @@ router.post('/login', async (req, res) => {
 
     // Only search across all tenant DBs if no explicit tenant was selected
     if (!user && !hasExplicitTenant) {
-      const mongoose = require('mongoose');
-      const URI = process.env.MONGODB_URI || 'mongodb://localhost:27017/zudodb';
-      const lastSlashIndex = URI.lastIndexOf('/');
-      const lastQuestionIndex = URI.indexOf('?', lastSlashIndex);
-      const CENTRAL_URI = URI.substring(0, lastSlashIndex + 1) + 'zudo-central' + (lastQuestionIndex !== -1 ? URI.substring(lastQuestionIndex) : '');
-      
-      const centralConn = await mongoose.createConnection(CENTRAL_URI).asPromise();
+      const { connectDBByLocation, getCentralConn } = require('../utils/db_manager');
+      const centralConn = await getCentralConn();
       const CentralLocation = centralConn.models.Location || centralConn.model('Location', require('../models/Location').schema);
       const locations = await CentralLocation.find({ isActive: true }).lean();
 
-      const { connectDBByLocation } = require('../utils/db_manager');
       for (const loc of locations) {
         const locId = loc._id.toString();
         const cityClean = loc.city.toLowerCase().replace(/\s+/g, '-');

@@ -11,11 +11,11 @@ const Location = require('../models/Location');
  */
 const seedLocationDB = async (connection, locationId) => {
   try {
-    const AdminModel = connection.model('Admin', Admin.schema);
-    const CategoryModel = connection.model('Category', Category.schema);
-    const SubCategoryModel = connection.model('SubCategory', SubCategory.schema);
-    const UserModel = connection.model('User', User.schema);
-    const LocationModel = connection.model('Location', Location.schema);
+    const AdminModel = connection.models.Admin || connection.model('Admin', Admin.schema);
+    const CategoryModel = connection.models.Category || connection.model('Category', Category.schema);
+    const SubCategoryModel = connection.models.SubCategory || connection.model('SubCategory', SubCategory.schema);
+    const UserModel = connection.models.User || connection.model('User', User.schema);
+    const LocationModel = connection.models.Location || connection.model('Location', Location.schema);
 
     console.log(`[Seeder] Copying original data from main database to location: ${locationId}`);
 
