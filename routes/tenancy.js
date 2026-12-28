@@ -1,20 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const mongoose = require('mongoose');
-
-// We connect to zudo-central for this route
-const CENTRAL_DB_NAME = 'zudo-central';
-let centralConn;
-
-const getCentralConn = async () => {
-  if (centralConn) return centralConn;
-  const URI = process.env.MONGODB_URI;
-  const lastSlashIndex = URI.lastIndexOf('/');
-  const lastQuestionIndex = URI.indexOf('?', lastSlashIndex);
-  const CENTRAL_URI = URI.substring(0, lastSlashIndex + 1) + CENTRAL_DB_NAME + (lastQuestionIndex !== -1 ? URI.substring(lastQuestionIndex) : '');
-  centralConn = await mongoose.createConnection(CENTRAL_URI).asPromise();
-  return centralConn;
-};
+const { getCentralConn } = require('../utils/db_manager');
 
 // @route   GET /api/tenancy/find/:pincode
 // @desc    Find database by pincode

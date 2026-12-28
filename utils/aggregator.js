@@ -1,16 +1,5 @@
 const mongoose = require('mongoose');
-const { connectDBByLocation } = require('./db_manager');
-
-let centralConn;
-const getCentralConn = async () => {
-  if (centralConn) return centralConn;
-  const URI = process.env.MONGODB_URI;
-  const lastSlashIndex = URI.lastIndexOf('/');
-  const lastQuestionIndex = URI.indexOf('?', lastSlashIndex);
-  const CENTRAL_URI = URI.substring(0, lastSlashIndex + 1) + 'zudo-central' + (lastQuestionIndex !== -1 ? URI.substring(lastQuestionIndex) : '');
-  centralConn = await mongoose.createConnection(CENTRAL_URI).asPromise();
-  return centralConn;
-};
+const { connectDBByLocation, getCentralConn } = require('./db_manager');
 
 const resolveLocationDbName = (loc) => {
   if (!loc) return null;

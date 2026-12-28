@@ -4,6 +4,7 @@ const Location = require('../models/Location');
 const Pincode = require('../models/Pincode');
 const { protect, superAdmin } = require('../middleware/auth');
 const { syncToCentral, removeFromCentral } = require('../utils/tenancy');
+const { getCentralConn, connectDBByLocation } = require('../utils/db_manager');
 const mongoose = require('mongoose');
 
 // @route   GET /api/locations/active
@@ -37,17 +38,7 @@ router.get('/:id/pincodes', protect, async (req, res) => {
   }
 });
 
-let centralConn;
-const getCentralConn = async () => {
-  if (centralConn) return centralConn;
-  const mongoose = require('mongoose');
-  const URI = process.env.MONGODB_URI;
-  const lastSlashIndex = URI.lastIndexOf('/');
-  const lastQuestionIndex = URI.indexOf('?', lastSlashIndex);
-  const CENTRAL_URI = URI.substring(0, lastSlashIndex + 1) + 'zudo-central' + (lastQuestionIndex !== -1 ? URI.substring(lastQuestionIndex) : '');
-  centralConn = await mongoose.createConnection(CENTRAL_URI).asPromise();
-  return centralConn;
-};
+// Central connection is provided by ../utils/db_manager (shared MongoDB pool)
 
 // @route   GET /api/locations
 // @desc    Get all locations from zudo-central
@@ -121,9 +112,9 @@ router.post('/', protect, superAdmin, async (req, res) => {
     );
 
     // 3. Create/Switch to the new DB and save location there too
-    const newConn = mongoose.connection.useDb(dbName, { useCache: true });
-    const NewLocation = newConn.model('Location', Location.schema);
-    const NewPincode = newConn.model('Pincode', Pincode.schema);
+    const newConn = await connectDBByLocation(centralLoc._id.toString(), dbName);
+    const NewLocation = newConn.models.Location || newConn.model('Location', Location.schema);
+    const NewPincode = newConn.models.Pincode || newConn.model('Pincode', Pincode.schema);
 
     // Upsert location in new DB
     const locInNewDb = await NewLocation.findOneAndUpdate(
@@ -201,10 +192,14 @@ router.put('/:id', protect, superAdmin, async (req, res) => {
     await Location.findByIdAndUpdate(req.params.id, data, { returnDocument: 'after' });
 
     // Sync changes to specific DB
-    const dbName = require('../utils/aggregator').resolveLocationDbName(location);
-    const newConn = mongoose.connection.useDb(dbName, { useCache: true });
-    const NewLocation = newConn.model('Location', Location.schema);
-    const NewPincode = newConn.model('Pincode', Pincode.schema);
+
+    const cityClean = location.city.toLowerCase().replace(/\s+/g, '-');
+    const dbName = `zudo-${cityClean}`;
+
+    const newConn = await connectDBByLocation(req.params.id, dbName);
+    const NewLocation = newConn.models.Location || newConn.model('Location', Location.schema);
+    const NewPincode = newConn.models.Pincode || newConn.model('Pincode', Pincode.schema);
+
 
     await NewLocation.findOneAndUpdate(
       { _id: location._id },

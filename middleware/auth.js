@@ -32,7 +32,7 @@ const findCustomerAccount = async (decoded, req) => {
       if (doc) {
         return { account: doc, sourceConn: explicitModel?.db || conn || mongoose.connection };
       }
-    } catch (e) {}
+    } catch (e) { }
     return null;
   };
 
@@ -43,7 +43,7 @@ const findCustomerAccount = async (decoded, req) => {
       const homeConn = await connectDBByLocation(decoded.homeLocationId || decoded.locationId || homeLoc, decoded.homeDbName || decoded.dbName || null);
       const homeFound = await tryFindInConn(homeConn);
       if (homeFound) return homeFound;
-    } catch (e) {}
+    } catch (e) { }
   }
 
   if (decoded.homeDbName) return null;
@@ -67,9 +67,9 @@ const findCustomerAccount = async (decoded, req) => {
         const tenantConn = await connectDBByLocation(loc._id.toString(), tenantDbName);
         const found = await tryFindInConn(tenantConn);
         if (found) return found;
-      } catch (e) {}
+      } catch (e) { }
     }
-  } catch (e) {}
+  } catch (e) { }
 
   return null;
 };
@@ -78,12 +78,12 @@ const protect = async (req, res, next) => {
   if (req.user) return next();
   req.portal = req.headers['x-portal'] || 'Super Admin';
   let token;
-  
+
   if (req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {
     try {
       token = req.headers.authorization.split(' ')[1];
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
-      
+
       let locationId = req.isGlobalAccess ? null : (req.locationId || decoded.locationId);
       const dbName = req.isGlobalAccess ? null : (req.dbName || decoded.dbName);
       let account;
@@ -152,7 +152,7 @@ const protect = async (req, res, next) => {
           }
         } catch (e) { /* ignore central lookup error */ }
       }
-      
+
       // 2. If not in Global, and it's a tenant session, try finding in Tenant DB
       if (!account && locationId) {
         const tenantConn = await connectDBByLocation(locationId, dbName);
@@ -176,7 +176,7 @@ const protect = async (req, res, next) => {
         const TenantAdmin = tenantConn.models.Admin || tenantConn.model('Admin', Admin.schema);
         const TenantSales = tenantConn.models.Sales || tenantConn.model('Sales', Admin.schema, 'sales');
         const CorrectAdminModel = account.role === 'sales' ? TenantSales : TenantAdmin;
-        
+
         const tenantModels = {
           Admin: CorrectAdminModel,
           Category: tenantConn.models.Category || tenantConn.model('Category', Category.schema),
@@ -218,7 +218,7 @@ const protect = async (req, res, next) => {
           return res.status(401).json({ message: 'Session expired, logged in from another device' });
         }
         req.admin = account;
-        req.user = account; 
+        req.user = account;
         req.dbName = req.isGlobalAccess ? null : (req.dbName || decoded.dbName);
         req.locationId = req.isGlobalAccess ? null : (req.locationId || decoded.locationId);
         return next();
