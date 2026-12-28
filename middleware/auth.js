@@ -16,6 +16,64 @@ const PopupAd = require('../models/PopupAd');
 const Banner = require('../models/Banner');
 const { connectDBByLocation, getCentralConn } = require('../utils/db_manager');
 
+const findCustomerAccount = async (decoded, req) => {
+  if (!decoded?.id || !mongoose.Types.ObjectId.isValid(decoded.id)) return null;
+  const checkedDbNames = new Set();
+
+  const tryFindInConn = async (conn, explicitModel = null) => {
+    if (!conn && !explicitModel) return null;
+    const dbKey = explicitModel?.db?.name || conn?.name;
+    if (dbKey && checkedDbNames.has(dbKey)) return null;
+    if (dbKey) checkedDbNames.add(dbKey);
+
+    try {
+      const UserModel = explicitModel || conn.models.User || conn.model('User', User.schema);
+      const doc = await UserModel.findById(decoded.id).select('-password');
+      if (doc) {
+        return { account: doc, sourceConn: explicitModel?.db || conn || mongoose.connection };
+      }
+    } catch (e) {}
+    return null;
+  };
+
+  // 1. Check active request DB first
+  const activeFound = await tryFindInConn(req.db || mongoose.connection, req.models?.User || User);
+  if (activeFound) return activeFound;
+
+  // 2. Check customer's home DB / location from JWT (supports cross-location switching)
+  const homeLoc = decoded.homeDbName || decoded.homeLocationId || decoded.dbName || decoded.locationId;
+  if (homeLoc && !['global', 'all', 'null', 'undefined'].includes(String(homeLoc).toLowerCase())) {
+    try {
+      const homeConn = await connectDBByLocation(decoded.homeLocationId || decoded.locationId || homeLoc, decoded.homeDbName || decoded.dbName || null);
+      const homeFound = await tryFindInConn(homeConn);
+      if (homeFound) return homeFound;
+    } catch (e) {}
+  }
+
+  // 3. Check default mongoose connection if not already checked
+  const defFound = await tryFindInConn(mongoose.connection, User);
+  if (defFound) return defFound;
+
+  // 4. Fallback scan across active tenant DBs (for legacy JWTs without homeDbName)
+  try {
+    const { resolveLocationDbName } = require('../utils/aggregator');
+    const centralConn = await getCentralConn();
+    const CentralLocation = centralConn.models.Location || centralConn.model('Location', Location.schema);
+    const activeLocs = await CentralLocation.find({ isActive: { $ne: false } }).lean();
+    for (const loc of activeLocs) {
+      const tenantDbName = resolveLocationDbName(loc);
+      if (!tenantDbName || checkedDbNames.has(tenantDbName)) continue;
+      try {
+        const tenantConn = await connectDBByLocation(loc._id.toString(), tenantDbName);
+        const found = await tryFindInConn(tenantConn);
+        if (found) return found;
+      } catch (e) {}
+    }
+  } catch (e) {}
+
+  return null;
+};
+
 const protect = async (req, res, next) => {
   req.portal = req.headers['x-portal'] || 'Super Admin';
   let token;
@@ -63,14 +121,15 @@ const protect = async (req, res, next) => {
           req.user.role = 'cash_collector';
           return next();
         }
-      } else if (decoded.role === 'user') {
-        const UserModel = req.models?.User || User;
-        account = UserModel ? await UserModel.findById(decoded.id).select('-password') : null;
-        if (account) {
+      } else if (decoded.role === 'user' || decoded.role === 'b2c' || decoded.role === 'b2b') {
+        const foundCust = await findCustomerAccount(decoded, req);
+        if (foundCust) {
+          account = foundCust.account;
           if (account.tokenVersion !== undefined && decoded.tokenVersion !== account.tokenVersion) {
             return res.status(401).json({ message: 'Session expired, logged in from another device', code: 'SESSION_INVALIDATED' });
           }
           req.user = account;
+          req.userDb = foundCust.sourceConn;
           return next();
         }
       }
@@ -158,14 +217,15 @@ const protect = async (req, res, next) => {
         return next();
       }
 
-      // Check User
-      const UserModel = req.models?.User || User;
-      account = UserModel ? await UserModel.findById(decoded.id).select('-password') : null;
-      if (account) {
+      // Check User (including cross-tenant lookup when customer switches location)
+      const foundCustomer = await findCustomerAccount(decoded, req);
+      if (foundCustomer) {
+        account = foundCustomer.account;
         if (account.tokenVersion !== undefined && decoded.tokenVersion !== account.tokenVersion) {
-          return res.status(401).json({ message: 'Session expired, logged in from another device' });
+          return res.status(401).json({ message: 'Session expired, logged in from another device', code: 'SESSION_INVALIDATED' });
         }
         req.user = account;
+        req.userDb = foundCustomer.sourceConn;
         return next();
       }
 
