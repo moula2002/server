@@ -18,13 +18,8 @@ const Counter = require('../models/Counter');
 const { getNextOrderNumber } = require('../utils/orderSequence');
 const { loadCommissions } = require('./products');
 const {
-  applyCommission,
-  calculatePricingBreakdown,
-  findCategoryCommission,
+  priceLine,
   round2,
-  extractUnitSize,
-  convertMeasurement,
-  normalizeUnit
 } = require('../utils/pricing');
 const {
   buildTargetLocation,
@@ -140,10 +135,15 @@ const getModels = (req) => {
 };
 
 // Middleware to resolve tenant DB for orders if accessed by global admin
+router.use('/admin', protect, (req, res, next) => {
+  if (!req.admin || req.admin.role === 'sales') return res.status(403).json({ message: 'Admin required' });
+  next();
+});
+
 router.param('id', async (req, res, next, id) => {
   console.log(`[router.param('id')] Intercepting ID: ${id}`);
   console.log(`[router.param('id')] req.isTenant: ${req.isTenant}, req.locationId: ${req.locationId}`);
-  if (req.isTenant || req.locationId) return next();
+  if (req.isTenant || req.locationId || !req.globalAdmin) return next();
 
   try {
     const { getTenantConnections } = require('../utils/db_manager');
@@ -494,6 +494,9 @@ const validateProductForOrderLocation = async (productData, targetLocation, acti
   if (!productData) {
     return { ok: false, status: 404, message: 'Product not found' };
   }
+  if (!productData.sellerId || (productData.locationId && String(productData.locationId) !== targetLocation.locationId)) {
+    return { ok: false, status: 404, message: 'Product unavailable' };
+  }
   if (productData.isProductVisible === false) {
     return { ok: false, status: 400, message: `Product "${productData.name}" is currently unavailable.` };
   }
@@ -549,7 +552,8 @@ const validateProductForOrderLocation = async (productData, targetLocation, acti
 // @access  Public or Private (Customer & Admin)
 router.post('/validate-cart', async (req, res) => {
   try {
-    const { items, role = 'b2c' } = req.body;
+    const { items } = req.body;
+    const role = req.delivery ? req.user.role : req.body.role || 'b2c';
     if (!items || !Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ message: 'Cart items are required for validation', valid: false });
     }
@@ -581,6 +585,7 @@ router.post('/validate-cart', async (req, res) => {
 
     const errors = [];
     const validatedItems = [];
+    const commissions = await loadCommissions(req);
 
     for (const item of items) {
       const rawPid = item.productId || item.product || item.id || item._id;
@@ -590,7 +595,7 @@ router.post('/validate-cart', async (req, res) => {
         continue;
       }
 
-      const productData = await ProductModel.findById(pId);
+      const productData = await ProductModel.findById(pId).lean();
       if (!productData) {
         errors.push({ productId: pId, message: `Product not found: ${item.name || pId}` });
         continue;
@@ -604,7 +609,7 @@ router.post('/validate-cart', async (req, res) => {
         activeDbConn
       );
       if (!locCheck.ok) {
-        errors.push({ productId: pId, productName: productData.name, message: locCheck.message });
+        errors.push({ productId: pId, message: 'Product unavailable' });
         continue;
       }
 
@@ -633,6 +638,10 @@ router.post('/validate-cart', async (req, res) => {
         });
       }
 
+      if (!validVariant(productData, item, role)) {
+        errors.push({ productId: pId, message: 'Invalid product variant' });
+        continue;
+      }
       const targetSize = item.variantSize || item.selectedPacketSize || item.sizeName;
       const stockInfo = getProductStock(productData, targetSize, role);
       if (stockInfo.stock < qty) {
@@ -645,7 +654,10 @@ router.post('/validate-cart', async (req, res) => {
         });
       }
 
+      const { breakdown } = priceLine(productData, commissions, req.delivery || {}, role, targetSize, qty);
       validatedItems.push({
+        price: breakdown.unitCustomerPrice,
+        totalAmount: breakdown.finalCustomerAmount,
         productId: pId,
         productName: productData.name,
         quantity: qty,
@@ -674,32 +686,16 @@ router.post('/validate-cart', async (req, res) => {
   }
 });
 
-const resolveOrderLocationAndPincode = async (req, rawPincode) => {
-  const cleanPin = String(rawPincode || '').trim();
-  const { resolveLocationContext, getActivePincodesForLocation } = require('../utils/aggregator');
-  let ctx = null;
-  const rawLoc = (req.locationId && !req.isGlobalAccess) ? req.locationId : (req.db?.name || null);
-  if (rawLoc && !['global', 'all', 'null', 'undefined', 'zudodb'].includes(String(rawLoc).toLowerCase())) {
-    try {
-      ctx = await resolveLocationContext(rawLoc);
-    } catch (e) {}
-  }
-  const canonicalLocationId = ctx?.locationId || null;
+const { addressScope, customerAddress } = require('../middleware/deliveryScope');
 
-  if (!cleanPin || cleanPin.toLowerCase() === 'all') {
-    return { locationId: canonicalLocationId, validatedPincode: null };
-  }
-  try {
-    const targetConn = ctx?.conn || req.db || mongoose.connection;
-    const { codeSet } = await getActivePincodesForLocation(targetConn, ctx?.location || null);
-    return {
-      locationId: canonicalLocationId,
-      validatedPincode: (codeSet.size === 0 || codeSet.has(cleanPin)) ? cleanPin : null
-    };
-  } catch (e) {
-    return { locationId: canonicalLocationId, validatedPincode: cleanPin };
-  }
-};
+function validVariant(product, item, role) {
+  if (!require('../utils/sellerLocation').supportsSegment(product, role)) return false;
+  const size = item.variantSize || item.selectedPacketSize || item.sizeName;
+  const variants = product[role]?.length ? product[role] : product.variants;
+  if (!size && variants?.length === 1) item.variantSize = variants[0].packetSize || variants[0].sizeName;
+  return !size ? !variants?.length || variants.length === 1 :
+    variants?.some(v => (v.packetSize || v.sizeName) === size);
+}
 
 // @route   POST /api/orders
 // @desc    Create new order
@@ -714,6 +710,9 @@ const handleCreateOrder = async (req, res, options = {}) => {
       return res.status(400).json({ message: 'No order items' });
     }
 
+    if (!req.branch || (req.user.role !== 'sales' && !options.forceSalesOrder && !req.delivery)) {
+      return res.status(403).json({ message: 'Verified delivery location required' });
+    }
     const orderCtx = await resolveStrictCustomerOrderContext(req);
     if (orderCtx.error) {
       return res.status(orderCtx.error.status).json({ message: orderCtx.error.message });
@@ -766,10 +765,15 @@ const handleCreateOrder = async (req, res, options = {}) => {
     }
 
     if (targetUserRole === 'b2b') {
+      if (!customerAddress(targetCustomer)) return res.status(403).json({ message: 'Approved customer required' });
       const delivery = resolveShippingAddress(targetCustomer, shippingAddress, { checkSnapshot: !isSalesOrder });
       if (delivery.status) return res.status(delivery.status).json({ message: delivery.message });
       shippingAddress = delivery.shippingAddress;
     }
+
+    if (req.delivery && targetUserRole === 'b2c') shippingAddress = customerAddress(targetCustomer);
+    const scope = await addressScope(shippingAddress);
+    if (!scope || scope.locationId !== req.locationId) return res.status(400).json({ message: 'Invalid delivery address' });
 
     // Early deduplication check: prevent accidental double-submission within 5 seconds
     const recentDuplicate = !options.quoteOnly && await OrderModel.findOne({
@@ -816,7 +820,7 @@ const handleCreateOrder = async (req, res, options = {}) => {
     for (const item of items) {
       const rawPid = item.productId || item.product || item.id || item._id;
       const pId = (rawPid && typeof rawPid === 'object' && rawPid._id) ? rawPid._id.toString() : rawPid?.toString();
-      const productData = await ProductModel.findById(pId);
+      const productData = await ProductModel.findById(pId).lean();
       if (!productData) {
         return res.status(404).json({ message: `Product not found: ${item.name || pId}` });
       }
@@ -828,7 +832,10 @@ const handleCreateOrder = async (req, res, options = {}) => {
         activeDbConn
       );
       if (!locCheck.ok) {
-        return res.status(locCheck.status).json({ message: locCheck.message });
+        return res.status(404).json({ message: 'Product unavailable' });
+      }
+      if (!validVariant(productData, item, targetUserRole)) {
+        return res.status(400).json({ message: 'Invalid product variant' });
       }
       validatedProducts.set(pId, productData);
 
@@ -871,7 +878,6 @@ const handleCreateOrder = async (req, res, options = {}) => {
       }
     }
 
-    const { locationId: orderLocationId, validatedPincode: validatedOrderPincode } = await resolveOrderLocationAndPincode(req, shippingAddress?.pincode);
     let calculatedTotal = 0;
     let calculatedTotalWithoutCommissions = 0;
     let totalGstCollected = 0;
@@ -881,93 +887,16 @@ const handleCreateOrder = async (req, res, options = {}) => {
     const enrichedItems = await Promise.all(items.map(async (item) => {
       const rawPid = item.productId || item.product || item.id || item._id;
       const pId = (rawPid && typeof rawPid === 'object' && rawPid._id) ? rawPid._id.toString() : rawPid?.toString();
-      let name = item.name;
-      let image = item.image || item.imageUrl;
-      let finalPrice = item.price;
-      let rawPrice = item.price;
-      let gstPercent = 0;
-      let gstAmount = 0;
-      let sellerInfo = null;
-
-      let targetSize = item.variantSize || item.selectedPacketSize || item.sizeName || null;
-      let basePriceObj = null;
-      let rawBasePriceObj = null;
-      let enrichedProduct = null;
-
       const productData = validatedProducts.get(pId);
-      if (productData) {
-        gstPercent = productData.gstPercent || 0;
-        // Apply commission price inflation dynamically using strictly validated pincode
-        const pDataObj = productData.toObject();
-        enrichedProduct = applyCommission(pDataObj, commissions, validatedOrderPincode, {
-          strictPincode: true,
-          locationId: orderLocationId
-        });
-
-        name = name || enrichedProduct.name;
-        image = image || enrichedProduct.imageUrl || enrichedProduct.image;
-
-        basePriceObj = enrichedProduct;
-        rawBasePriceObj = pDataObj;
-        const variantArray = targetUserRole === 'b2b' ? (enrichedProduct.b2b || []) : (enrichedProduct.b2c || []);
-        const rawVariantArray = targetUserRole === 'b2b' ? (pDataObj.b2b || []) : (pDataObj.b2c || []);
-
-        if (targetSize && variantArray.length > 0) {
-          const variant = variantArray.find(v => (v.packetSize || v.sizeName) === targetSize);
-          const rawVariant = rawVariantArray.find(v => (v.packetSize || v.sizeName) === targetSize);
-          if (variant) {
-            basePriceObj = variant;
-            if (rawVariant) rawBasePriceObj = rawVariant;
-            const sizeStr = variant.packetSize || variant.sizeName;
-            if (sizeStr && !name.includes(sizeStr)) {
-              name = `${name} - ${sizeStr}`;
-            }
-          }
-        } else if (targetSize && enrichedProduct.variants && enrichedProduct.variants.length > 0) {
-          // Fallback to old variants array just in case
-          const variant = enrichedProduct.variants.find(v => v.sizeName === targetSize);
-          const rawVariant = (pDataObj.variants || []).find(v => v.sizeName === targetSize);
-          if (variant) {
-            basePriceObj = variant;
-            if (rawVariant) rawBasePriceObj = rawVariant;
-            if (variant.sizeName && !name.includes(variant.sizeName)) {
-              name = `${name} - ${variant.sizeName}`;
-            }
-          }
-        }
-
-        // Fallback to first variant if root price is 0 and no variant was specified
-        if (!targetSize && (!basePriceObj.price || basePriceObj.price === 0)) {
-          const fallbackArray = targetUserRole === 'b2b' ?
-            (enrichedProduct.b2b?.length ? enrichedProduct.b2b : enrichedProduct.variants) :
-            (enrichedProduct.b2c?.length ? enrichedProduct.b2c : enrichedProduct.variants);
-          const rawFallbackArray = targetUserRole === 'b2b' ?
-            (pDataObj.b2b?.length ? pDataObj.b2b : pDataObj.variants) :
-            (pDataObj.b2c?.length ? pDataObj.b2c : pDataObj.variants);
-          if (fallbackArray && fallbackArray.length > 0) {
-            basePriceObj = fallbackArray[0];
-            if (rawFallbackArray && rawFallbackArray.length > 0) {
-              rawBasePriceObj = rawFallbackArray[0];
-            }
-          }
-        }
-
-        // Calculate seller price based on target user role and quantity tiers
-        rawPrice = targetUserRole === 'b2b'
-          ? (rawBasePriceObj.sellerB2bPrice !== undefined && rawBasePriceObj.sellerB2bPrice !== null ? rawBasePriceObj.sellerB2bPrice : (rawBasePriceObj.b2bPrice || rawBasePriceObj.sellerPrice || rawBasePriceObj.price))
-          : (rawBasePriceObj.sellerPrice !== undefined && rawBasePriceObj.sellerPrice !== null ? rawBasePriceObj.sellerPrice : rawBasePriceObj.price);
-
-        if (targetUserRole === 'b2b' && basePriceObj.priceTiers && basePriceObj.priceTiers.length > 0) {
-          const sortedTiers = [...basePriceObj.priceTiers].sort((a, b) => b.minQty - a.minQty);
-          const applicableTier = sortedTiers.find(t => item.quantity >= t.minQty);
-          if (applicableTier && rawBasePriceObj.priceTiers && rawBasePriceObj.priceTiers.length > 0) {
-            const rawApplicableTier = rawBasePriceObj.priceTiers.find(t => t.minQty === applicableTier.minQty);
-            if (rawApplicableTier) {
-              rawPrice = rawApplicableTier.sellerPrice !== undefined ? rawApplicableTier.sellerPrice : rawApplicableTier.price;
-            }
-          }
-        }
-
+      const targetSize = item.variantSize || item.selectedPacketSize || item.sizeName || null;
+      const name = targetSize && !productData.name.includes(targetSize)
+        ? productData.name + ' - ' + targetSize : productData.name;
+      const image = productData.imageUrl || productData.image;
+      const { breakdown, variantId: itemVariantId } = priceLine(
+        productData, commissions, scope, targetUserRole, targetSize, item.quantity
+      );
+      let sellerInfo = null;
+      {
         const effectiveSellerId = productData.sellerId || productData.seller;
         if (effectiveSellerId && !options.quoteOnly) {
           const seller = await SellerModel.findById(effectiveSellerId);
@@ -984,48 +913,6 @@ const handleCreateOrder = async (req, res, options = {}) => {
           }
         }
       }
-
-      const itemPackagingType = rawBasePriceObj?.packagingType || productData?.packagingType || productData?.unit || 'BAG';
-      const itemMeasurementBasis = rawBasePriceObj?.measurementBasis || rawBasePriceObj?.measurementUnit || productData?.measurementBasis || productData?.measurementUnit || 'KG';
-      const packageSize = targetUserRole === 'b2b'
-        ? rawBasePriceObj?.packetSize || rawBasePriceObj?.sizeName || productData?.unitSize
-        : targetSize || productData?.unitSize || item.unitSize;
-      const itemUnitSize = extractUnitSize(
-        rawBasePriceObj?.unitSize || rawBasePriceObj?.sizeValue || packageSize,
-        1
-      );
-      const itemPriceBasis = rawBasePriceObj?.priceBasis || productData?.priceBasis || (rawBasePriceObj?.isPackagePrice ? 'per_package' : 'per_unit');
-      const itemGstPercent = rawBasePriceObj?.gstPercent !== undefined && rawBasePriceObj?.gstPercent !== null ? rawBasePriceObj.gstPercent : (productData?.gstPercent || 0);
-      const itemStock = rawBasePriceObj?.stock !== undefined ? rawBasePriceObj.stock : (productData?.stock || 0);
-      const itemVariantId = (basePriceObj && basePriceObj !== enrichedProduct) ? (basePriceObj._id || null) : null;
-
-      const commRule = productData ? findCategoryCommission(commissions, productData.categoryId, itemPackagingType, itemMeasurementBasis, validatedOrderPincode, {
-        strictPincode: true,
-        locationId: orderLocationId
-      }) : null;
-      const commType = commRule ? (commRule.commissionType || 'flat') : 'flat';
-      const commVal = commRule ? (Number(commRule.commissionValue) || 0) : 0;
-      const commUnit = commRule?.unit || itemMeasurementBasis;
-
-      const breakdown = calculatePricingBreakdown({
-        sellerUnitPrice: Number(rawPrice) || 0,
-        sellerPrice: Number(rawPrice) || 0,
-        sellerPricePerBaseUnit: rawBasePriceObj?.sellerPricePerBaseUnit,
-        sellerPricePerProductUnit: rawBasePriceObj?.sellerPricePerProductUnit,
-        priceBasis: itemPriceBasis,
-        packagingType: itemPackagingType,
-        measurementBasis: itemMeasurementBasis,
-        unit: itemPackagingType,
-        measurementUnit: itemMeasurementBasis,
-        commissionUnit: commUnit,
-        commissionType: commType,
-        commissionValue: Number(commVal) || 0,
-        unitSize: itemUnitSize,
-        gstPercent: itemGstPercent,
-        quantity: item.quantity,
-        availableStock: itemStock,
-        isB2B: targetUserRole === 'b2b'
-      });
 
       calculatedTotal += breakdown.finalCustomerAmount;
       calculatedTotalWithoutCommissions += (breakdown.totalSellerAmount + breakdown.totalGst);
@@ -1120,6 +1007,7 @@ const handleCreateOrder = async (req, res, options = {}) => {
     // --- End Minimum Bill Check ---
 
     const pricing = await priceOrder(targetUserRole, shippingAddress, calculatedTotal);
+    if (options.quoteOnly && targetUserRole !== 'b2b') return res.json(pricing);
     if (targetUserRole === 'b2b' && !isSalesOrder) {
       const customer = String(targetUserId);
       const destination = JSON.stringify([shippingAddress.address, shippingAddress.city, shippingAddress.state, shippingAddress.pincode]);
@@ -2822,6 +2710,14 @@ router.get('/:id/track', protect, async (req, res) => {
 // @route   POST /api/orders/admin/create
 // @desc    Admin manually create order for a user
 // @access  Private (Admin only)
+async function orderCustomer(req, UserModel, userId) {
+  const local = await UserModel.findById(userId);
+  if (local || !req.globalAdmin) return local;
+  // A customer can have an approved delivery address outside the account's home DB.
+  const found = await require('../utils/aggregator').findDocAcrossTenants('User', userId, req, { role: 'b2b' });
+  return found?.doc;
+}
+
 router.post('/admin/create', protect, async (req, res) => {
   try {
     if (!req.admin) {
@@ -2839,17 +2735,19 @@ router.post('/admin/create', protect, async (req, res) => {
     }
 
     const { User: UserModel, Order: OrderModel, Product: ProductModel, Seller: SellerModel } = getModels(req);
-    const targetUser = await UserModel.findById(userId);
+    const targetUser = await orderCustomer(req, UserModel, userId);
     if (!targetUser) {
       return res.status(404).json({ message: 'Customer not found' });
     }
     if (targetUser.role === 'b2b') {
+      if (!customerAddress(targetUser)) return res.status(403).json({ message: 'Approved customer required' });
       const delivery = resolveShippingAddress(targetUser, shippingAddress, { checkSnapshot: false });
       if (delivery.status) return res.status(delivery.status).json({ message: delivery.message });
       shippingAddress = delivery.shippingAddress;
     }
 
     // Validate stock, quantity, and seller maximum order quantity (MOQ)
+    const adminProducts = new Map();
     const adminCombinedQuantities = {};
     for (const item of items) {
       const rawPid = item.productId || item.product || item.id || item._id;
@@ -2866,11 +2764,16 @@ router.post('/admin/create', protect, async (req, res) => {
     for (const item of items) {
       const rawPid = item.productId || item.product || item.id || item._id;
       const pId = (rawPid && typeof rawPid === 'object' && rawPid._id) ? rawPid._id.toString() : rawPid?.toString();
-      const productData = await ProductModel.findById(pId);
+      const productData = await ProductModel.findById(pId).lean();
+      if (!req.branch || !(await validateProductForOrderLocation(productData, req.branch, req.dbName, SellerModel, req.db)).ok ||
+          !validVariant(productData, item, targetUser.role)) {
+        throw Object.assign(new Error('Invalid product or variant for this location'), { status: 400 });
+      }
       if (!productData) {
         return res.status(404).json({ message: `Product not found: ${item.name || pId}` });
       }
 
+      adminProducts.set(pId, productData);
       // Enforce positive integer quantity
       const qty = parseInt(item.quantity, 10);
       if (!qty || isNaN(qty) || qty <= 0 || Number(item.quantity) !== qty) {
@@ -2910,7 +2813,8 @@ router.post('/admin/create', protect, async (req, res) => {
       }
     }
 
-    const { locationId: adminOrderLocationId, validatedPincode: validatedAdminOrderPincode } = await resolveOrderLocationAndPincode(req, shippingAddress?.pincode);
+    const scope = await addressScope(shippingAddress);
+    if (!scope || scope.locationId !== req.locationId) return res.status(400).json({ message: 'Shipping city or pincode does not match the selected branch' });
     let calculatedTotal = 0;
     let calculatedTotalWithoutCommissions = 0;
     let totalGstCollected = 0;
@@ -2920,120 +2824,13 @@ router.post('/admin/create', protect, async (req, res) => {
     const enrichedItems = await Promise.all(items.map(async (item) => {
       const rawPid = item.productId || item.product || item.id || item._id;
       const pId = (rawPid && typeof rawPid === 'object' && rawPid._id) ? rawPid._id.toString() : rawPid?.toString();
-      const productData = await ProductModel.findById(pId);
-      if (!productData) {
-        throw new Error(`Product not found: ${pId}`);
-      }
-
-      const pDataObj = productData.toObject ? productData.toObject() : productData;
-      const enrichedProduct = applyCommission(pDataObj, commissions, validatedAdminOrderPincode, {
-        strictPincode: true,
-        locationId: adminOrderLocationId
-      });
-
-      let basePriceObj = enrichedProduct;
-      let rawBasePriceObj = pDataObj;
-      let name = item.name || enrichedProduct.name || productData.name;
-      let gstPercent = productData.gstPercent || 0;
-
-      const variantArray = targetUser.role === 'b2b' ? (enrichedProduct.b2b || []) : (enrichedProduct.b2c || []);
-      const rawVariantArray = targetUser.role === 'b2b' ? (pDataObj.b2b || []) : (pDataObj.b2c || []);
-      const targetSize = item.variantSize || item.selectedPacketSize || item.sizeName;
-
-      if (targetSize && variantArray.length > 0) {
-        const variant = variantArray.find(v => (v.packetSize || v.sizeName) === targetSize);
-        const rawVariant = rawVariantArray.find(v => (v.packetSize || v.sizeName) === targetSize);
-        if (variant) {
-          basePriceObj = variant;
-          if (rawVariant) rawBasePriceObj = rawVariant;
-          const sizeStr = variant.packetSize || variant.sizeName;
-          if (sizeStr && !name.includes(sizeStr)) {
-            name = `${name} - ${sizeStr}`;
-          }
-        }
-      } else if (targetSize && enrichedProduct.variants && enrichedProduct.variants.length > 0) {
-        const variant = enrichedProduct.variants.find(v => v.sizeName === targetSize);
-        const rawVariant = (pDataObj.variants || []).find(v => v.sizeName === targetSize);
-        if (variant) {
-          basePriceObj = variant;
-          if (rawVariant) rawBasePriceObj = rawVariant;
-          if (variant.sizeName && !name.includes(variant.sizeName)) {
-            name = `${name} - ${variant.sizeName}`;
-          }
-        }
-      }
-
-      // Fallback to first variant if root price is 0 and no variant was specified
-      if (!targetSize && (!basePriceObj.price || basePriceObj.price === 0)) {
-        const fallbackArray = targetUser.role === 'b2b' ?
-          (enrichedProduct.b2b?.length ? enrichedProduct.b2b : enrichedProduct.variants) :
-          (enrichedProduct.b2c?.length ? enrichedProduct.b2c : enrichedProduct.variants);
-        const rawFallbackArray = targetUser.role === 'b2b' ?
-          (pDataObj.b2b?.length ? pDataObj.b2b : pDataObj.variants) :
-          (pDataObj.b2c?.length ? pDataObj.b2c : pDataObj.variants);
-        if (fallbackArray && fallbackArray.length > 0) {
-          basePriceObj = fallbackArray[0];
-          if (rawFallbackArray && rawFallbackArray.length > 0) {
-            rawBasePriceObj = rawFallbackArray[0];
-          }
-        }
-      }
-
-      let rawPrice = targetUser.role === 'b2b'
-        ? (rawBasePriceObj.sellerB2bPrice !== undefined && rawBasePriceObj.sellerB2bPrice !== null ? rawBasePriceObj.sellerB2bPrice : (rawBasePriceObj.b2bPrice || rawBasePriceObj.sellerPrice || rawBasePriceObj.price))
-        : (rawBasePriceObj.sellerPrice !== undefined && rawBasePriceObj.sellerPrice !== null ? rawBasePriceObj.sellerPrice : rawBasePriceObj.price);
-
-      if (targetUser.role === 'b2b' && basePriceObj.priceTiers && basePriceObj.priceTiers.length > 0) {
-        const sortedTiers = [...basePriceObj.priceTiers].sort((a, b) => b.minQty - a.minQty);
-        const applicableTier = sortedTiers.find(t => item.quantity >= t.minQty);
-        if (applicableTier && rawBasePriceObj.priceTiers && rawBasePriceObj.priceTiers.length > 0) {
-          const rawApplicableTier = rawBasePriceObj.priceTiers.find(t => t.minQty === applicableTier.minQty);
-          if (rawApplicableTier) {
-            rawPrice = rawApplicableTier.sellerPrice !== undefined ? rawApplicableTier.sellerPrice : rawApplicableTier.price;
-          }
-        }
-      }
-
-      const itemPackagingType = rawBasePriceObj?.packagingType || productData?.packagingType || productData?.unit || 'BAG';
-      const itemMeasurementBasis = rawBasePriceObj?.measurementBasis || rawBasePriceObj?.measurementUnit || productData?.measurementBasis || productData?.measurementUnit || 'KG';
-      const itemPriceBasis = rawBasePriceObj?.priceBasis || productData?.priceBasis || (rawBasePriceObj?.isPackagePrice ? 'per_package' : 'per_unit');
-      const targetUnitSize = extractUnitSize(
-        item.unitSize ||
-        (rawBasePriceObj && rawBasePriceObj.unitSize) ||
-        (basePriceObj && basePriceObj.unitSize) ||
-        targetSize ||
-        (productData && productData.unitSize),
-        1
+      const productData = adminProducts.get(pId);
+      const targetSize = item.variantSize || item.selectedPacketSize || item.sizeName || null;
+      const name = targetSize && !productData.name.includes(targetSize)
+        ? productData.name + ' - ' + targetSize : productData.name;
+      const { breakdown, variantId } = priceLine(
+        productData, commissions, scope, targetUser.role, targetSize, item.quantity
       );
-
-      const commRule = productData ? findCategoryCommission(commissions, productData.categoryId, itemPackagingType, itemMeasurementBasis, validatedAdminOrderPincode, {
-        strictPincode: true,
-        locationId: adminOrderLocationId
-      }) : null;
-      const commType = commRule ? (commRule.commissionType || 'flat') : 'flat';
-      const commVal = commRule ? (Number(commRule.commissionValue) || 0) : 0;
-      const commUnit = commRule?.unit || itemMeasurementBasis;
-
-      const breakdown = calculatePricingBreakdown({
-        sellerUnitPrice: Number(rawPrice) || 0,
-        sellerPrice: Number(rawPrice) || 0,
-        sellerPricePerBaseUnit: rawBasePriceObj?.sellerPricePerBaseUnit,
-        sellerPricePerProductUnit: rawBasePriceObj?.sellerPricePerProductUnit,
-        priceBasis: itemPriceBasis,
-        packagingType: itemPackagingType,
-        measurementBasis: itemMeasurementBasis,
-        unit: itemPackagingType,
-        measurementUnit: itemMeasurementBasis,
-        commissionUnit: commUnit,
-        commissionType: commType,
-        commissionValue: Number(commVal) || 0,
-        unitSize: targetUnitSize,
-        gstPercent: gstPercent,
-        quantity: item.quantity,
-        availableStock: productData ? (productData.stock || 0) : 0,
-        isB2B: targetUser.role === 'b2b'
-      });
-
       let sellerInfo = null;
       if (productData.sellerId) {
         const seller = await SellerModel.findById(productData.sellerId);
@@ -3057,7 +2854,7 @@ router.post('/admin/create', protect, async (req, res) => {
 
       return {
         productId: pId,
-        variantId: (basePriceObj && basePriceObj !== enrichedProduct) ? (basePriceObj._id || null) : null,
+        variantId,
         variantSize: targetSize,
         name: name,
         quantity: item.quantity,
@@ -3125,7 +2922,11 @@ router.post('/admin/create', protect, async (req, res) => {
     const totalCommissionCollectedRounded = round2(totalCommissionCollected);
     const totalGstCollectedRounded = round2(totalGstCollected);
 
-    const CounterModel = scopedModels.Counter || getModels(req).Counter;
+    if (req.body.preview === true) return res.json({ ...pricing, items: enrichedItems });
+    if (req.body.expectedTotal != null && req.body.expectedTotal !== pricing.totalAmount) {
+      return res.status(409).json({ message: 'Pricing changed. Review totals again.' });
+    }
+    const CounterModel = getModels(req).Counter;
     const adminOrderNumber = await getNextOrderNumber(CounterModel, OrderModel);
     const { invoiceSequence: adminInvSeq, orderRef: adminOrdRef, invoiceNumber: adminInvNum } = await assignInvoiceDetails(OrderModel);
 
@@ -3168,7 +2969,7 @@ router.post('/admin/create', protect, async (req, res) => {
     res.status(201).json(populated);
   } catch (error) {
     console.error('Admin manual order creation error:', error);
-    res.status(500).json({ message: error.message });
+    res.status(error.status === 400 ? 400 : 500).json({ message: error.message });
   }
 });
 
@@ -3181,7 +2982,7 @@ router.put('/admin/:id/items', protect, async (req, res) => {
       return res.status(403).json({ message: 'Not authorized, admin only' });
     }
 
-    const { items, shippingAddress } = req.body;
+    let { items, shippingAddress } = req.body;
     if ((!items || items.length === 0) && !shippingAddress) {
       return res.status(400).json({ message: 'Items list or shipping address is required' });
     }
@@ -3190,6 +2991,17 @@ router.put('/admin/:id/items', protect, async (req, res) => {
     const order = await OrderModel.findById(req.params.id);
     if (!order) {
       return res.status(404).json({ message: 'Order not found' });
+    }
+
+    if (!req.branch) return res.status(400).json({ message: 'Select the order location' });
+    if (!items?.length) items = order.items.map(i => i.toObject());
+    const targetUser = await orderCustomer(req, UserModel, order.userId);
+    if (!targetUser) return res.status(404).json({ message: 'Unknown customer' });
+    if (targetUser.role === 'b2b') {
+      if (!customerAddress(targetUser)) return res.status(403).json({ message: 'Approved customer required' });
+      const delivery = resolveShippingAddress(targetUser, shippingAddress, { checkSnapshot: false });
+      if (delivery.status) return res.status(delivery.status).json({ message: delivery.message });
+      shippingAddress = delivery.shippingAddress;
     }
 
     // Update consignee shipping address if provided
@@ -3206,10 +3018,10 @@ router.put('/admin/:id/items', protect, async (req, res) => {
     }
 
     if (items && Array.isArray(items) && items.length > 0) {
-      const targetUser = await UserModel.findById(order.userId);
       const userRole = targetUser ? targetUser.role : 'b2c';
 
-      const { locationId: editOrderLocationId, validatedPincode: validatedEditOrderPincode } = await resolveOrderLocationAndPincode(req, order.shippingAddress?.pincode);
+      const scope = await addressScope(order.shippingAddress);
+      if (!scope || scope.locationId !== req.locationId) return res.status(400).json({ message: 'Shipping city or pincode does not match the selected branch' });
       let calculatedTotal = 0;
       let calculatedTotalWithoutCommissions = 0;
       let totalGstCollected = 0;
@@ -3218,7 +3030,11 @@ router.put('/admin/:id/items', protect, async (req, res) => {
 
       const enrichedItems = await Promise.all(items.map(async (item) => {
         const pId = item.productId || item.product;
-        const productData = await ProductModel.findById(pId);
+        const productData = await ProductModel.findById(pId).lean();
+        if (!req.branch || !(await validateProductForOrderLocation(productData, req.branch, req.dbName, SellerModel, req.db)).ok ||
+            !validVariant(productData, item, userRole)) {
+          throw Object.assign(new Error('Invalid product or variant for this location'), { status: 400 });
+        }
         if (!productData) {
           throw new Error(`Product not found: ${pId}`);
         }
@@ -3230,74 +3046,12 @@ router.put('/admin/:id/items', protect, async (req, res) => {
         }
         item.quantity = qty;
 
-        const pDataObj = productData.toObject ? productData.toObject() : productData;
-        const enrichedProduct = applyCommission(pDataObj, commissions, validatedEditOrderPincode, {
-          strictPincode: true,
-          locationId: editOrderLocationId
-        });
-
-        let basePriceObj = enrichedProduct;
-        let rawBasePriceObj = pDataObj;
-        let name = item.name || enrichedProduct.name || productData.name;
-        let gstPercent = productData.gstPercent || 0;
-
-        const variantArray = userRole === 'b2b' ? (enrichedProduct.b2b || []) : (enrichedProduct.b2c || []);
-        const rawVariantArray = userRole === 'b2b' ? (pDataObj.b2b || []) : (pDataObj.b2c || []);
-        const targetSize = item.variantSize || item.selectedPacketSize || item.sizeName;
-
-        if (targetSize && variantArray.length > 0) {
-          const variant = variantArray.find(v => (v.packetSize || v.sizeName) === targetSize);
-          const rawVariant = rawVariantArray.find(v => (v.packetSize || v.sizeName) === targetSize);
-          if (variant) {
-            basePriceObj = variant;
-            if (rawVariant) rawBasePriceObj = rawVariant;
-            const sizeStr = variant.packetSize || variant.sizeName;
-            if (sizeStr && !name.includes(sizeStr)) {
-              name = `${name} - ${sizeStr}`;
-            }
-          }
-        } else if (targetSize && enrichedProduct.variants && enrichedProduct.variants.length > 0) {
-          const variant = enrichedProduct.variants.find(v => v.sizeName === targetSize);
-          const rawVariant = (pDataObj.variants || []).find(v => v.sizeName === targetSize);
-          if (variant) {
-            basePriceObj = variant;
-            if (rawVariant) rawBasePriceObj = rawVariant;
-            if (variant.sizeName && !name.includes(variant.sizeName)) {
-              name = `${name} - ${variant.sizeName}`;
-            }
-          }
-        }
-
-        if (!targetSize && (!basePriceObj.price || basePriceObj.price === 0)) {
-          const fallbackArray = userRole === 'b2b' ?
-            (enrichedProduct.b2b?.length ? enrichedProduct.b2b : enrichedProduct.variants) :
-            (enrichedProduct.b2c?.length ? enrichedProduct.b2c : enrichedProduct.variants);
-          const rawFallbackArray = userRole === 'b2b' ?
-            (pDataObj.b2b?.length ? pDataObj.b2b : pDataObj.variants) :
-            (pDataObj.b2c?.length ? pDataObj.b2c : pDataObj.variants);
-          if (fallbackArray && fallbackArray.length > 0) {
-            basePriceObj = fallbackArray[0];
-            if (rawFallbackArray && rawFallbackArray.length > 0) {
-              rawBasePriceObj = rawFallbackArray[0];
-            }
-          }
-        }
-
-        let rawPrice = userRole === 'b2b'
-          ? (rawBasePriceObj.sellerB2bPrice !== undefined && rawBasePriceObj.sellerB2bPrice !== null ? rawBasePriceObj.sellerB2bPrice : (rawBasePriceObj.b2bPrice || rawBasePriceObj.sellerPrice || rawBasePriceObj.price))
-          : (rawBasePriceObj.sellerPrice !== undefined && rawBasePriceObj.sellerPrice !== null ? rawBasePriceObj.sellerPrice : rawBasePriceObj.price);
-
-        if (userRole === 'b2b' && basePriceObj.priceTiers && basePriceObj.priceTiers.length > 0) {
-          const sortedTiers = [...basePriceObj.priceTiers].sort((a, b) => b.minQty - a.minQty);
-          const applicableTier = sortedTiers.find(t => item.quantity >= t.minQty);
-          if (applicableTier && rawBasePriceObj.priceTiers && rawBasePriceObj.priceTiers.length > 0) {
-            const rawApplicableTier = rawBasePriceObj.priceTiers.find(t => t.minQty === applicableTier.minQty);
-            if (rawApplicableTier) {
-              rawPrice = rawApplicableTier.sellerPrice !== undefined ? rawApplicableTier.sellerPrice : rawApplicableTier.price;
-            }
-          }
-        }
-
+        const targetSize = item.variantSize || item.selectedPacketSize || item.sizeName || null;
+        const name = targetSize && !productData.name.includes(targetSize)
+          ? productData.name + ' - ' + targetSize : productData.name;
+        const { breakdown, variantId } = priceLine(
+          productData, commissions, scope, userRole, targetSize, item.quantity
+        );
         // Check Maximum Order Quantity (MOQ) limit
         const maxOrderLimit = productData.maxOrderQuantity !== undefined && productData.maxOrderQuantity !== null
           ? Number(productData.maxOrderQuantity)
@@ -3308,51 +3062,11 @@ router.put('/admin/:id/items', protect, async (req, res) => {
         }
 
         // Check stock limit
-        const targetSizeCheck = item.variantSize || item.selectedPacketSize;
+        const targetSizeCheck = targetSize;
         const stockInfo = getProductStock(productData, targetSizeCheck, userRole);
         if (stockInfo.stock < item.quantity) {
           throw new Error(`Insufficient stock for product "${productData.name}"${targetSizeCheck ? ` (${targetSizeCheck})` : ''}. Available: ${stockInfo.stock}, Requested: ${item.quantity}`);
         }
-
-        const itemPackagingType = rawBasePriceObj?.packagingType || productData?.packagingType || productData?.unit || 'BAG';
-        const itemMeasurementBasis = rawBasePriceObj?.measurementBasis || rawBasePriceObj?.measurementUnit || productData?.measurementBasis || productData?.measurementUnit || 'KG';
-        const itemPriceBasis = rawBasePriceObj?.priceBasis || productData?.priceBasis || (rawBasePriceObj?.isPackagePrice ? 'per_package' : 'per_unit');
-        const commRule = findCategoryCommission(commissions, productData.categoryId, itemPackagingType, itemMeasurementBasis, validatedEditOrderPincode, {
-          strictPincode: true,
-          locationId: editOrderLocationId
-        });
-        const commType = commRule ? (commRule.commissionType || 'flat') : 'flat';
-        const commVal = commRule ? (Number(commRule.commissionValue) || 0) : 0;
-        const commUnit = commRule?.unit || itemMeasurementBasis;
-
-        const targetUnitSize = extractUnitSize(
-          item.unitSize ||
-          (rawBasePriceObj && rawBasePriceObj.unitSize) ||
-          (basePriceObj && basePriceObj.unitSize) ||
-          targetSizeCheck ||
-          (productData && productData.unitSize),
-          1
-        );
-
-        const breakdown = calculatePricingBreakdown({
-          sellerUnitPrice: Number(rawPrice) || 0,
-          sellerPrice: Number(rawPrice) || 0,
-          sellerPricePerBaseUnit: rawBasePriceObj?.sellerPricePerBaseUnit,
-          sellerPricePerProductUnit: rawBasePriceObj?.sellerPricePerProductUnit,
-          priceBasis: itemPriceBasis,
-          packagingType: itemPackagingType,
-          measurementBasis: itemMeasurementBasis,
-          unit: itemPackagingType,
-          measurementUnit: itemMeasurementBasis,
-          commissionUnit: commUnit,
-          commissionType: commType,
-          commissionValue: Number(commVal) || 0,
-          unitSize: targetUnitSize,
-          gstPercent: gstPercent,
-          quantity: item.quantity,
-          availableStock: productData ? (productData.stock || 0) : 0,
-          isB2B: userRole === 'b2b'
-        });
 
         let sellerInfo = null;
         if (productData.sellerId) {
@@ -3376,7 +3090,7 @@ router.put('/admin/:id/items', protect, async (req, res) => {
 
         return {
           productId: pId,
-          variantId: (basePriceObj && basePriceObj !== enrichedProduct) ? (basePriceObj._id || null) : null,
+          variantId,
           variantSize: targetSize,
           name: name,
           quantity: item.quantity,
@@ -3435,6 +3149,10 @@ router.put('/admin/:id/items', protect, async (req, res) => {
       order.totalGstAmount = round2(totalGstCollected);
     }
 
+    if (req.body.preview === true) return res.json({ totalAmount: order.totalAmount, items: order.items });
+    if (req.body.expectedTotal != null && req.body.expectedTotal !== order.totalAmount) {
+      return res.status(409).json({ message: 'Pricing changed. Review totals again.' });
+    }
     await order.save();
 
     const populated = await OrderModel.findById(order._id)
@@ -3447,7 +3165,7 @@ router.put('/admin/:id/items', protect, async (req, res) => {
     res.json(populated);
   } catch (error) {
     console.error('Admin order items update error:', error);
-    res.status(500).json({ message: error.message });
+    res.status(error.status === 400 ? 400 : 500).json({ message: error.message });
   }
 });
 

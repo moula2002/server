@@ -205,103 +205,14 @@ function findCategoryCommission(commissions, categoryId, unit, measurementUnit =
   const targetCatId = getCatIdStr(categoryId);
   if (!targetCatId) return null;
 
-  const targetUnit = normalizeUnit(unit);
-  const targetMeasUnit = normalizeUnit(measurementUnit);
-  const rawPincode = pincode !== undefined && pincode !== null ? String(pincode).trim() : '';
-  const targetPincode = rawPincode.toLowerCase();
-  const hasExplicitPincode = Boolean(targetPincode && targetPincode !== 'all');
-  const strictPincode = options && typeof options === 'object' && options.strictPincode !== undefined
-    ? Boolean(options.strictPincode)
-    : hasExplicitPincode;
-
-  // In strict pincode mode, missing/'All' pincode yields 0 commission
-  if (strictPincode && !hasExplicitPincode) {
-    return null;
-  }
-
-  const targetLocId = options?.locationId ? String(options.locationId) : null;
-  const catComms = commissions.filter(c => {
-    if (!c || c.commissionStatus === 'Inactive') return false;
-    if (getCatIdStr(c.categoryId) !== targetCatId) return false;
-    if (targetLocId && c.locationId && String(c.locationId) !== targetLocId) return false;
-    return true;
-  });
-  if (catComms.length === 0) return null;
-
-  let extractedUnit = targetUnit;
-  if (!extractedUnit || extractedUnit === 'pcs' || extractedUnit === 'bag' || extractedUnit === 'tin') {
-    const match = (unit || '').toString().match(/[0-9.]*\s*(kg|g|ltr|pcs|gm|ltrs|kgs|ton|tin|bag|ml)/i);
-    if (match && match[1]) {
-      extractedUnit = normalizeUnit(match[1]);
-    }
-  }
-
-  let bestCandidate = null;
-  let bestScore = -1;
-
-  for (const c of catComms) {
-    const cUnit = normalizeUnit(c.unit);
-    const cPinRaw = (c.pincode !== undefined && c.pincode !== null ? String(c.pincode) : 'all').trim();
-    const cPin = cPinRaw.toLowerCase();
-
-    const isExactUnit = targetUnit && cUnit === targetUnit;
-    const isMeasMatch = targetMeasUnit && cUnit === targetMeasUnit;
-    const isExtractedUnit = extractedUnit && cUnit === extractedUnit;
-    const isConvertible = (targetMeasUnit || extractedUnit) && convertMeasurement(1, (targetMeasUnit || extractedUnit), cUnit) !== null;
-
-    const isPinMatch = hasExplicitPincode && cPin === targetPincode;
-    const isPinAll = !c.pincode || cPin === '' || cPin === 'all';
-
-    // Strict Pincode Isolation:
-    // - In strict mode (customer/pincode requests): ONLY exact matching pincode qualifies; NO 'All' fallback and NO other pincodes.
-    // - In non-strict mode (no pincode specified): pincode-specific rules must NEVER match or leak; only legacy 'All' rules qualify.
-    if (strictPincode) {
-      if (!isPinMatch) continue;
-    } else {
-      if (!isPinAll && !isPinMatch) continue;
-    }
-
-    let score = 0;
-    // Priority 1: Exact direct match on product measurement basis (e.g. KG == KG, LTR == LTR)
-    if (isMeasMatch) {
-      if (isPinMatch) score = 200;
-      else if (isPinAll) score = 190;
-      else score = 180;
-    }
-    // Priority 2: Direct match on packaging container unit (e.g. BOX == BOX, BAG == BAG)
-    else if (isExactUnit) {
-      if (isPinMatch) score = 150;
-      else if (isPinAll) score = 140;
-      else score = 130;
-    }
-    // Priority 3: Compatible unit conversion (e.g. ton <-> kg)
-    else if (isConvertible) {
-      if (isPinMatch) score = 100;
-      else if (isPinAll) score = 90;
-      else score = 80;
-    }
-    // Priority 4: Extracted Unit Match
-    else if (isExtractedUnit) {
-      if (isPinMatch) score = 60;
-      else if (isPinAll) score = 50;
-      else score = 40;
-    }
-    // Priority 5: Pincode match only
-    else if (isPinMatch) {
-      score = 20;
-    } else if (isPinAll) {
-      score = 15;
-    } else {
-      score = 5;
-    }
-
-    if (score > bestScore) {
-      bestScore = score;
-      bestCandidate = c;
-    }
-  }
-
-  return bestCandidate;
+  const pin = String(pincode || '').trim();
+  const location = getCatIdStr(options?.locationId);
+  if (!location || !/^\d{6}$/.test(pin)) return null;
+  const basis = normalizeUnit(measurementUnit) || normalizeUnit(unit);
+  if (!basis) return null;
+  return commissions.find(c => c && c.commissionStatus !== 'Inactive' &&
+    getCatIdStr(c.locationId) === location && String(c.pincode).trim() === pin &&
+    getCatIdStr(c.categoryId) === targetCatId && normalizeUnit(c.unit) === basis) || null;
 }
 
 /**
@@ -511,7 +422,7 @@ function processProductPricing(payload, commissions = [], pincode = null, option
 
   const priceBasis = payload.priceBasis || (payload.isPackagePrice !== undefined ? (payload.isPackagePrice ? 'per_package' : 'per_unit') : 'per_package');
 
-  const targetPincode = pincode || payload.pincode || payload.sellerPincode || payload.shippingPincode || null;
+  const targetPincode = pincode;
   const findOpts = {
     locationId: options?.locationId || payload.locationId || null,
     ...(options?.strictPincode !== undefined ? { strictPincode: options.strictPincode } : {})
@@ -822,23 +733,14 @@ function applyCommission(product, commissions = [], pincode = null, options = {}
 
   const packagingType = (product.packagingType || product.unit || 'BAG').trim();
   const unit = packagingType;
-  const measurementBasis = (product.measurementBasis || product.measurementUnit || 'KG').trim();
+  const measurementBasis = (product.measurementBasis || product.measurementUnit || product.unit || '').trim();
   const measurementUnit = measurementBasis;
   const unitSize = extractUnitSize(product.unitSize, 1);
   const priceBasis = product.priceBasis || (product.isPackagePrice ? 'per_package' : 'per_unit');
 
-  let ruleList = [];
-  let directRule = null;
-  if (Array.isArray(commissions)) {
-    ruleList = commissions;
-  } else if (commissions && typeof commissions === 'object') {
-    directRule = commissions;
-  }
-  const findOpts = {
-    locationId: options?.locationId || product.locationId || null,
-    ...(options?.strictPincode !== undefined ? { strictPincode: options.strictPincode } : {})
-  };
-  const adminRule = directRule || findCategoryCommission(ruleList, product.categoryId, unit, measurementUnit, pincode, findOpts);
+  const ruleList = Array.isArray(commissions) ? commissions : [commissions];
+  const findOpts = { locationId: options?.locationId || product.locationId };
+  const adminRule = measurementUnit && findCategoryCommission(ruleList, product.categoryId, unit, measurementUnit, pincode, findOpts);
 
   let commissionType = 'flat';
   let commissionValue = 0;
@@ -865,7 +767,7 @@ function applyCommission(product, commissions = [], pincode = null, options = {}
   }
 
   let sellerPrice = parseFloat(rawSeller) || 0;
-  let sellerB2bPrice = sellerPrice;
+  const sellerB2bPrice = Number(product.sellerB2bPrice) || sellerPrice;
 
   const extraOpts = { unit, packagingType, measurementUnit, measurementBasis, commissionRule: adminRule, priceBasis };
   const availableStock = typeof product.stock === 'number' ? product.stock : (parseInt(product.stock, 10) || 0);
@@ -880,9 +782,9 @@ function applyCommission(product, commissions = [], pincode = null, options = {}
 
   const newB2c = (product.b2c || []).map(v => {
     const vPriceBasis = v.priceBasis || (v.isPackagePrice !== undefined ? (v.isPackagePrice ? 'per_package' : 'per_unit') : 'per_package');
-    const vUnitSize = extractUnitSize(v.unitSize || v.packetSizeVal || v.packetSize, unitSize);
+    const vUnitSize = extractUnitSize(v.unitSize || v.packetSizeVal || v.packetSize || v.sizeName, unitSize);
     const vPkgType = v.packagingType || packagingType || 'BAG';
-    const vMeasUnit = v.measurementBasis || v.measurementUnit || measurementBasis || 'KG';
+    const vMeasUnit = v.measurementBasis || v.measurementUnit || measurementBasis || vPkgType;
     const vStock = v.stock !== undefined && v.stock !== '' && v.stock !== null ? parseInt(v.stock, 10) || 0 : 0;
 
     let vSellerPrice = 0;
@@ -906,12 +808,14 @@ function applyCommission(product, commissions = [], pincode = null, options = {}
       }
     }
 
-    const vGst = isPrimaryPackageMatch
-      ? gstRate
-      : (v.gstPercent !== undefined && v.gstPercent !== '' && v.gstPercent !== null ? parseFloat(v.gstPercent) || 0 : (parseFloat(product.gstPercent) || 0));
+    const vGst = Number(v.gstPercent ?? gstRate) || 0;
 
+    const variantRule = findCategoryCommission(ruleList, product.categoryId, vPkgType, vMeasUnit, pincode, findOpts);
+    const commissionType = variantRule?.commissionType || 'flat';
+    const commissionValue = Number(variantRule?.commissionValue) || 0;
     const vExtraOpts = {
       ...extraOpts,
+      commissionRule: variantRule,
       priceBasis: vPriceBasis,
       isPackagePrice: vPriceBasis === 'per_package',
       unit: vPkgType,
@@ -919,7 +823,7 @@ function applyCommission(product, commissions = [], pincode = null, options = {}
       measurementUnit: vMeasUnit,
       measurementBasis: vMeasUnit
     };
-    const vCalc = calculateCustomerPrice(vSellerPrice, commissionType, commissionValue, vUnitSize, vGst, false, vExtraOpts);
+    const vCalc = calculateCustomerPrice(vSellerPrice, commissionType, commissionValue, vUnitSize, vGst, isGstInclusive, vExtraOpts);
     return {
       ...v,
       unitSize: vUnitSize,
@@ -934,7 +838,8 @@ function applyCommission(product, commissions = [], pincode = null, options = {}
       adminCommissionPerBaseUnit: vCalc.adminCommissionPerBaseUnit,
       commissionPerProductUnit: vCalc.commissionPerProductUnit,
       customerUnitBasePrice: vCalc.customerUnitBasePrice,
-      price: vCalc.customerFinalPricePerProductUnit || vCalc.customerPrice,
+      customerFinalPricePerProductUnit: vCalc.customerFinalPricePerProductUnit,
+      price: vCalc.customerFinalPricePerProductUnit,
       commissionType,
       commissionValue,
       commissionAmount: vCalc.commissionAmount,
@@ -944,11 +849,11 @@ function applyCommission(product, commissions = [], pincode = null, options = {}
     };
   });
 
-  const newB2b = (product.b2b || []).map(v => {
+  const priceBusinessVariant = v => {
     const vPriceBasis = v.priceBasis || (v.isPackagePrice !== undefined ? (v.isPackagePrice ? 'per_package' : 'per_unit') : 'per_package');
-    const vUnitSize = extractUnitSize(v.unitSize || v.packetSizeVal || v.packetSize, unitSize);
+    const vUnitSize = extractUnitSize(v.unitSize || v.packetSizeVal || v.packetSize || v.sizeName, unitSize);
     const vPkgType = v.packagingType || packagingType || 'BAG';
-    const vMeasUnit = v.measurementBasis || v.measurementUnit || measurementBasis || 'KG';
+    const vMeasUnit = v.measurementBasis || v.measurementUnit || measurementBasis || vPkgType;
     const vStock = v.stock !== undefined && v.stock !== '' && v.stock !== null ? parseInt(v.stock, 10) || 0 : 0;
 
     let vSellerPrice = 0;
@@ -972,12 +877,14 @@ function applyCommission(product, commissions = [], pincode = null, options = {}
       }
     }
 
-    const vGst = isPrimaryPackageMatch
-      ? gstRate
-      : (v.gstPercent !== undefined && v.gstPercent !== '' && v.gstPercent !== null ? parseFloat(v.gstPercent) || 0 : (parseFloat(product.gstPercent) || 0));
+    const vGst = Number(v.gstPercent ?? gstRate) || 0;
 
+    const variantRule = findCategoryCommission(ruleList, product.categoryId, vPkgType, vMeasUnit, pincode, findOpts);
+    const commissionType = variantRule?.commissionType || 'flat';
+    const commissionValue = Number(variantRule?.commissionValue) || 0;
     const vExtraOpts = {
       ...extraOpts,
+      commissionRule: variantRule,
       priceBasis: vPriceBasis,
       isPackagePrice: vPriceBasis === 'per_package',
       unit: vPkgType,
@@ -985,13 +892,13 @@ function applyCommission(product, commissions = [], pincode = null, options = {}
       measurementUnit: vMeasUnit,
       measurementBasis: vMeasUnit
     };
-    const vCalc = calculateCustomerPrice(vSellerPrice, commissionType, commissionValue, vUnitSize, vGst, false, vExtraOpts);
+    const vCalc = calculateCustomerPrice(vSellerPrice, commissionType, commissionValue, vUnitSize, vGst, isGstInclusive, vExtraOpts);
 
     let newTiers = v.priceTiers;
     if (Array.isArray(v.priceTiers)) {
       newTiers = v.priceTiers.map(t => {
         const tSellerPrice = t.sellerPrice !== undefined && t.sellerPrice !== null ? t.sellerPrice : (t.price || 0);
-        const { customerPrice: tCustomerPrice, sellerPricePerProductUnit: tSellerPricePerProductUnit, sellerPricePerBaseUnit: tSellerPricePerBaseUnit } = calculateCustomerPrice(tSellerPrice, commissionType, commissionValue, vUnitSize, vGst, false, vExtraOpts);
+        const { customerFinalPricePerProductUnit: tCustomerPrice, sellerPricePerProductUnit: tSellerPricePerProductUnit, sellerPricePerBaseUnit: tSellerPricePerBaseUnit } = calculateCustomerPrice(tSellerPrice, commissionType, commissionValue, vUnitSize, vGst, isGstInclusive, vExtraOpts);
         return {
           ...t,
           sellerPrice: tSellerPricePerProductUnit,
@@ -1016,7 +923,8 @@ function applyCommission(product, commissions = [], pincode = null, options = {}
       adminCommissionPerBaseUnit: vCalc.adminCommissionPerBaseUnit,
       commissionPerProductUnit: vCalc.commissionPerProductUnit,
       customerUnitBasePrice: vCalc.customerUnitBasePrice,
-      price: vCalc.customerFinalPricePerProductUnit || vCalc.customerPrice,
+      customerFinalPricePerProductUnit: vCalc.customerFinalPricePerProductUnit,
+      price: vCalc.customerFinalPricePerProductUnit,
       commissionType,
       commissionValue,
       commissionAmount: vCalc.commissionAmount,
@@ -1025,13 +933,15 @@ function applyCommission(product, commissions = [], pincode = null, options = {}
       stock: vStock,
       priceTiers: newTiers
     };
-  });
+  };
+  const newB2b = (product.b2b || []).map(priceBusinessVariant);
+  const variants = (product.variants || []).map(priceBusinessVariant);
 
   let newPriceTiers = product.priceTiers;
   if (Array.isArray(product.priceTiers)) {
     newPriceTiers = product.priceTiers.map(t => {
       const tSellerPrice = t.sellerPrice !== undefined && t.sellerPrice !== null ? t.sellerPrice : (t.price || 0);
-      const { customerPrice: tCustomerPrice } = calculateCustomerPrice(tSellerPrice, commissionType, commissionValue, unitSize, 0, false, extraOpts);
+      const { customerFinalPricePerProductUnit: tCustomerPrice } = calculateCustomerPrice(tSellerPrice, commissionType, commissionValue, unitSize, gstRate, isGstInclusive, extraOpts);
       return {
         ...t,
         sellerPrice: tSellerPrice,
@@ -1107,6 +1017,7 @@ function applyCommission(product, commissions = [], pincode = null, options = {}
     b2bPrice: finalCustomerB2bPrice,
     b2c: newB2c,
     b2b: newB2b,
+    variants,
     priceTiers: newPriceTiers
   };
 }
@@ -1219,9 +1130,8 @@ function calculatePricingBreakdown({
   const totalMeasurementQuantity = round2(uSize * qty);
   const totalProductWeight = totalMeasurementQuantity;
 
-  // Step 5: Total Commission = Total Weight * Admin Commission Per Unit (e.g. 60 KG * 20 = 1200)
-  const factor = compatibility.isCompatible ? (compatibility.conversionFactor !== undefined ? compatibility.conversionFactor : 1) : 1;
-  const totalCommission = cType === 'flat' ? round2(totalMeasurementQuantity * (cVal * factor)) : round2(commissionPerProductUnit * qty);
+  // Match the per-package rounding used in the catalog and cart.
+  const totalCommission = round2(commissionPerProductUnit * qty);
 
   // Step 6: Subtotal (3000 + 1200 = 4200)
   const subtotal = round2(totalSellerAmount + totalCommission);
@@ -1237,7 +1147,7 @@ function calculatePricingBreakdown({
       totalGst = round2(subtotal - baseBeforeTax);
       finalCustomerAmount = subtotal;
     } else {
-      totalGst = round2(subtotal * (gstRate / 100));
+      totalGst = round2(round2(customerUnitBasePrice * (gstRate / 100)) * qty);
       finalCustomerAmount = round2(subtotal + totalGst);
     }
   }
@@ -1327,7 +1237,32 @@ function calculatePricingBreakdown({
   };
 }
 
+// Catalog, cart, quotes and persisted orders use the same normalized seller
+// prices, selected measurement basis, tier and commission.
+function priceLine(product, commissions, scope, role, size, quantity) {
+  const priced = applyCommission(product, commissions, scope.pincode, scope);
+  const variants = priced[role]?.length ? priced[role] : priced.variants;
+  const selected = size ? variants.find(v => (v.packetSize || v.sizeName) === size)
+    : variants.length === 1 ? variants[0] : priced;
+  if (!selected) throw Object.assign(new Error('Invalid variant'), { status: 400 });
+  const tier = role === 'b2b' && selected.priceTiers?.filter(t => t.minQty <= quantity)
+    .sort((a, b) => b.minQty - a.minQty)[0];
+  const sellerPrice = tier ? tier.sellerPrice :
+    (role === 'b2b' && selected === priced ? priced.sellerB2bPrice : selected.sellerPrice);
+  const basis = selected.measurementBasis || selected.measurementUnit || priced.measurementBasis;
+  const breakdown = calculatePricingBreakdown({
+    sellerPrice, priceBasis: selected.priceBasis || priced.priceBasis,
+    packagingType: selected.packagingType || priced.packagingType,
+    measurementBasis: basis, measurementUnit: basis, commissionUnit: basis,
+    unitSize: selected.unitSize, commissionType: selected.commissionType,
+    commissionValue: selected.commissionValue, gstPercent: selected.gstPercent,
+    quantity, availableStock: selected.stock, isGstInclusive: priced.isGstInclusive
+  });
+  return { breakdown, variantId: selected === priced ? null : selected._id || null };
+}
+
 module.exports = {
+  priceLine,
   round2,
   normalizeUnit,
   extractUnitSize,

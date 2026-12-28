@@ -58,8 +58,8 @@ const resolveUserAuthLocation = async (req, existingUser = null) => {
 };
 
 const signUserToken = (user, locCtx = null, sourceDbName = null) => {
-  const finalLocId = locCtx?.locationId || (user.locationId ? String(user.locationId) : null);
-  const finalDbName = locCtx?.dbName || user.dbName || null;
+  const finalLocId = user.locationId ? String(user.locationId) : null;
+  const finalDbName = user.dbName || sourceDbName || null;
   const homeDbName = sourceDbName || user.constructor?.db?.name || finalDbName || null;
   const homeLocationId = (user.locationId ? String(user.locationId) : null) || finalLocId || null;
   return jwt.sign(
@@ -399,6 +399,12 @@ router.post('/register', async (req, res) => {
       : req.models.User;
     const deliveryAddress = role === 'b2b' ? parseAddress(req.body.deliveryAddress) : null;
     const deliveryPhone = role === 'b2b' ? parsePhone(phone) : null;
+    if (deliveryAddress) {
+      const scope = await require('../middleware/deliveryScope').addressScope(deliveryAddress);
+      if (!scope || scope.locationId !== locCtx?.locationId || (req.branch && req.locationId !== scope.locationId)) {
+        return res.status(400).json({ message: 'Select the active branch serving your delivery address' });
+      }
+    }
     if (role === 'b2b' && (!deliveryAddress || !deliveryPhone)) {
       return res.status(400).json({ message: 'B2B signup requires a delivery address with a six-digit pincode and a valid contact phone' });
     }
@@ -473,11 +479,6 @@ router.post('/user-login', async (req, res) => {
 
     if (user && (await user.comparePassword(password))) {
       user.tokenVersion = (user.tokenVersion || 0) + 1;
-      if (locCtx) {
-        user.locationId = locCtx.locationId;
-        user.locationName = locCtx.location?.city || user.locationName || null;
-        user.dbName = locCtx.dbName;
-      }
       await user.save();
       const token = signUserToken(user, locCtx, userSourceDbName);
       const salesAssociate = await getSalesAssociateForUser(req, user);
@@ -535,6 +536,7 @@ router.get('/profile', protect, async (req, res) => {
 // @desc    Get all users (for Admin Directory)
 // @access  Private/Admin
 router.get('/users', protect, async (req, res) => {
+  if (!req.admin || req.admin.role === 'sales') return res.status(403).json({ message: 'Admin required' });
   try {
     const filter = {};
     if (req.portal === 'B2B') filter.role = 'b2b';
@@ -641,6 +643,7 @@ const resolveModelForAction = async (modelName, id, req) => {
 // @route   GET /api/auth/b2b-pending
 // @desc    Get pending B2B users
 router.get('/b2b-pending', protect, async (req, res) => {
+  if (!req.admin || req.admin.role === 'sales') return res.status(403).json({ message: 'Admin required' });
   try {
     let users;
     let tenantUserModel = getModel('User', req);
@@ -673,6 +676,7 @@ router.get('/b2b-pending', protect, async (req, res) => {
 // @route   GET /api/auth/b2b-verified
 // @desc    Get verified B2B users
 router.get('/b2b-verified', protect, async (req, res) => {
+  if (!req.admin || req.admin.role === 'sales') return res.status(403).json({ message: 'Admin required' });
   try {
     let users;
     let tenantUserModel = getModel('User', req);
@@ -734,6 +738,7 @@ router.post('/b2b-verify-submit', protect, async (req, res) => {
 // @route   PUT /api/auth/verify-b2b/:id
 // @desc    Verify a B2B user
 router.put('/verify-b2b/:id', protect, async (req, res) => {
+  if (!req.admin || req.admin.role === 'sales') return res.status(403).json({ message: 'Admin required' });
   try {
     const { Model: UserModel, doc: existing, conn } = await resolveModelForAction('User', req.params.id, req);
     if (!existing || !UserModel) return res.status(404).json({ message: 'User not found' });
@@ -769,6 +774,7 @@ router.put('/verify-b2b/:id', protect, async (req, res) => {
 // @route   PUT /api/auth/reject-b2b/:id
 // @desc    Reject a B2B user
 router.put('/reject-b2b/:id', protect, async (req, res) => {
+  if (!req.admin || req.admin.role === 'sales') return res.status(403).json({ message: 'Admin required' });
   try {
     const { Model: UserModel, doc: existing, conn } = await resolveModelForAction('User', req.params.id, req);
     if (!existing || !UserModel) return res.status(404).json({ message: 'User not found' });
@@ -804,6 +810,7 @@ router.put('/reject-b2b/:id', protect, async (req, res) => {
 // @route   PUT /api/auth/block-b2b/:id
 // @desc    Block a B2B user
 router.put('/block-b2b/:id', protect, async (req, res) => {
+  if (!req.admin || req.admin.role === 'sales') return res.status(403).json({ message: 'Admin required' });
   try {
     const { Model: UserModel, doc: existing, conn } = await resolveModelForAction('User', req.params.id, req);
     if (!existing || !UserModel) return res.status(404).json({ message: 'User not found' });
@@ -839,6 +846,7 @@ router.put('/block-b2b/:id', protect, async (req, res) => {
 // @route   DELETE /api/auth/users/:id
 // @desc    Delete a user
 router.delete('/users/:id', protect, async (req, res) => {
+  if (!req.admin || req.admin.role === 'sales') return res.status(403).json({ message: 'Admin required' });
   try {
     const { Model: UserModel, doc: existing } = await resolveModelForAction('User', req.params.id, req);
     if (!existing || !UserModel) return res.status(404).json({ message: 'User not found' });
@@ -914,6 +922,7 @@ router.post('/create-admin', protect, superAdmin, async (req, res) => {
 });
 
 router.get('/admins', protect, async (req, res) => {
+  if (!req.admin || req.admin.role === 'sales') return res.status(403).json({ message: 'Admin required' });
   try {
     if (req.admin.role !== 'super_admin' && req.admin.role !== 'manager') {
       return res.status(403).json({ message: 'Access denied' });
@@ -1023,7 +1032,7 @@ router.put('/profile', protect, async (req, res) => {
         admin.name = req.body.name || admin.name;
         admin.email = req.body.email || admin.email;
         admin.phone = req.body.phone || admin.phone;
-        admin.locationId = (req.body.locationId === '') ? null : (req.body.locationId || admin.locationId);
+        if (req.globalAdmin) admin.locationId = (req.body.locationId === '') ? null : (req.body.locationId || admin.locationId);
 
         if (req.body.pincodes !== undefined) {
           admin.pincodes = req.body.pincodes;
@@ -1134,11 +1143,6 @@ router.post('/google-login', async (req, res) => {
     }
 
     user.tokenVersion = (user.tokenVersion || 0) + 1;
-    if (locCtx) {
-      user.locationId = locCtx.locationId;
-      user.locationName = locCtx.location?.city || user.locationName || null;
-      user.dbName = locCtx.dbName;
-    }
     await user.save();
 
     const token = signUserToken(user, locCtx, userSourceDbName);
@@ -1409,6 +1413,7 @@ router.get('/sales', protect, async (req, res) => {
 // @desc    Edit user details
 // @access  Private/Admin
 router.put('/users/:id', protect, async (req, res) => {
+  if (!req.admin || req.admin.role === 'sales') return res.status(403).json({ message: 'Admin required' });
   console.log(`[DEBUG] PUT /users/:id hit with id: ${req.params.id}`);
   try {
     const { doc: user } = await resolveModelForAction('User', req.params.id, req);
@@ -1438,6 +1443,7 @@ router.put('/users/:id', protect, async (req, res) => {
 // @desc    Delete a user
 // @access  Private/Admin
 router.delete('/users/:id', protect, async (req, res) => {
+  if (!req.admin || req.admin.role === 'sales') return res.status(403).json({ message: 'Admin required' });
   try {
     const { doc: user } = await resolveModelForAction('User', req.params.id, req);
     if (!user) return res.status(404).json({ message: 'User not found' });
@@ -1453,6 +1459,7 @@ router.delete('/users/:id', protect, async (req, res) => {
 // @desc    Toggle block status for a user
 // @access  Private/Admin
 router.put('/users/:id/block', protect, async (req, res) => {
+  if (!req.admin || req.admin.role === 'sales') return res.status(403).json({ message: 'Admin required' });
   try {
     const { doc: user } = await resolveModelForAction('User', req.params.id, req);
     if (!user) return res.status(404).json({ message: 'User not found' });

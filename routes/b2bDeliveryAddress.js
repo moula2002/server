@@ -4,6 +4,7 @@ const { protect } = require('../middleware/auth');
 const { getModel } = require('../utils/model_loader');
 const { parseAddress, parsePhone, getDeliveryAddress } = require('../utils/b2bDeliveryAddress');
 
+const { addressScope } = require('../middleware/deliveryScope');
 const router = express.Router();
 const requestStatuses = ['pending', 'approved', 'rejected'];
 
@@ -37,18 +38,26 @@ function deliveryProfile(user) {
 }
 
 // Customer's current delivery address and latest request.
-router.get('/', protect, requireCustomer, async (req, res) => {
-  const user = await getModel('User', req).findOne({ _id: req.user._id, role: 'b2b' })
+router.get('/', protect, async (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
+  if (req.user.role === 'b2c') {
+    const address = require('../middleware/deliveryScope').customerAddress(req.user);
+    return res.json({ address, scope: await addressScope(address) });
+  }
+  if (req.user.role !== 'b2b') return res.status(403).json({ message: 'Customer required' });
+  const user = await req.user.constructor.findOne({ _id: req.user._id, role: 'b2b' })
     .select('+b2bAddressChangeRequest');
   if (!user) return res.status(404).json({ message: 'B2B customer not found' });
-  res.json(deliveryProfile(user));
+  const profile = deliveryProfile(user);
+  const scope = user.isVerified ? await addressScope(profile.address) : null;
+  res.json({ ...profile, scope });
 });
 
 router.put('/phone', protect, requireCustomer, async (req, res) => {
   const phone = parsePhone(req.body?.phone);
   if (!phone) return res.status(400).json({ message: 'Enter a valid delivery contact phone number' });
 
-  const user = await getModel('User', req).findOneAndUpdate(
+  const user = await req.user.constructor.findOneAndUpdate(
     { _id: req.user._id, role: 'b2b' },
     { $set: { b2bDeliveryPhone: phone } },
     { returnDocument: 'after' }
@@ -63,7 +72,7 @@ router.post('/requests', protect, requireCustomer, async (req, res) => {
     return res.status(400).json({ message: 'Enter a street address, city, state and six-digit pincode' });
   }
 
-  const UserModel = getModel('User', req);
+  const UserModel = req.user.constructor;
   const customer = await UserModel.findOne({ _id: req.user._id, role: 'b2b' })
     .select('+b2bAddressChangeRequest');
   if (!customer) return res.status(404).json({ message: 'B2B customer not found' });
@@ -184,6 +193,7 @@ router.put('/admin/requests/:customerId/:requestId', protect, requireReviewer, a
   };
   if (action === 'approve') {
     const address = request.proposedAddress.toObject();
+    if (!await addressScope(address)) return res.status(400).json({ message: 'Address must have an active city and pincode' });
     Object.assign(updates, {
       b2bDeliveryAddress: address,
       businessAddress: address.address,

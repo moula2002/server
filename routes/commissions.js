@@ -17,7 +17,7 @@ router.get('/', protect, async (req, res) => {
       resolveLocationContext
     } = require('../utils/aggregator');
 
-    const requestedLoc = req.query.locationId || (req.locationId && !req.isGlobalAccess ? req.locationId : null);
+    const requestedLoc = req.locationId || (req.globalAdmin ? req.query.locationId : null);
     const cleanPincode = req.query.pincode !== undefined ? String(req.query.pincode || '').trim() : '';
     const rawPincodes = req.query.pincodes !== undefined ? String(req.query.pincodes || '') : '';
     const pincodeList = rawPincodes
@@ -36,6 +36,8 @@ router.get('/', protect, async (req, res) => {
       if (!ctx) {
         return res.status(404).json({ message: 'Selected location not found or inactive' });
       }
+      if (!req.globalAdmin && ctx.locationId !== req.locationId) return res.status(403).json({ message: 'Wrong branch' });
+      filter.locationId = ctx.location._id;
       const CommissionModel = ctx.conn.models.Commission || ctx.conn.model('Commission', require('../models/Commission').schema);
       const commissions = await CommissionModel.find(filter).lean();
       return res.json(commissions.map(c => ({
@@ -59,27 +61,13 @@ router.get('/', protect, async (req, res) => {
 });
 
 
-// Helper to safely drop obsolete single-unit index if it exists
-const dropObsoleteCommissionIndex = async (CommissionModel) => {
-  try {
-    if (CommissionModel && CommissionModel.collection) {
-      const indexes = await CommissionModel.collection.indexes();
-      if (indexes.some(idx => idx.name === 'categoryId_1_unit_1')) {
-        await CommissionModel.collection.dropIndex('categoryId_1_unit_1');
-      }
-    }
-  } catch (e) {
-    // Ignore if index doesn't exist
-  }
-};
-
 // @route   GET /api/commissions/category/:categoryId
 // @desc    Get commissions for a specific category (isolated by location + optional pincode)
 router.get('/category/:categoryId', protect, async (req, res) => {
   try {
     const { categoryId } = req.params;
     const { aggregateGET, resolveLocationContext } = require('../utils/aggregator');
-    const requestedLoc = req.query.locationId || (req.locationId && !req.isGlobalAccess ? req.locationId : null);
+    const requestedLoc = req.locationId || (req.globalAdmin ? req.query.locationId : null);
     const cleanPincode = req.query.pincode !== undefined ? String(req.query.pincode || '').trim() : '';
     const rawPincodes = req.query.pincodes !== undefined ? String(req.query.pincodes || '') : '';
     const pincodeList = rawPincodes
@@ -98,6 +86,8 @@ router.get('/category/:categoryId', protect, async (req, res) => {
       if (!ctx) {
         return res.status(404).json({ message: 'Selected location not found or inactive' });
       }
+      if (!req.globalAdmin && ctx.locationId !== req.locationId) return res.status(403).json({ message: 'Wrong branch' });
+      filter.locationId = ctx.location._id;
       const CommissionModel = ctx.conn.models.Commission || ctx.conn.model('Commission', require('../models/Commission').schema);
       const comms = await CommissionModel.find(filter).lean();
       return res.json(comms.map(c => ({
@@ -195,6 +185,7 @@ router.put('/category/:categoryId', protect, async (req, res) => {
       scopePins.push(cleanScopePin);
     }
 
+    if (!scopePins.length) return res.status(400).json({ message: 'Select an active pincode' });
     if (!Array.isArray(commissions)) {
       return res.status(400).json({ message: 'Commissions array is required.' });
     }
@@ -233,10 +224,10 @@ router.put('/category/:categoryId', protect, async (req, res) => {
         return res.status(400).json({ message: 'Commission value must be a non-negative number.' });
       }
 
-      const key = `${unit.toLowerCase()}:::${pin.toLowerCase()}`;
-      if (!seen.has(key)) {
-        seen.add(key);
-        rulesToInsert.push({
+      const key = `${require('../utils/pricing').normalizeUnit(unit)}:::${pin.toLowerCase()}`;
+      if (seen.has(key)) return res.status(400).json({ message: 'Duplicate commission unit' });
+      seen.add(key);
+      rulesToInsert.push({
           categoryId: catObjId,
           unit,
           commissionType: comm.commissionType,
@@ -244,39 +235,25 @@ router.put('/category/:categoryId', protect, async (req, res) => {
           pincode: pin,
           locationId: ctx.location._id,
           locationName: ctx.location.city
-        });
-      }
+      });
     }
 
-    await dropObsoleteCommissionIndex(CommissionModel);
 
-    // Strictly delete ONLY matching (categoryId + selected pincode(s)) in THIS tenant DB
-    const deleteFilter = { categoryId: catObjId };
-    if (scopePins.length === 1) {
-      deleteFilter.pincode = scopePins[0];
-    } else if (scopePins.length > 1) {
-      deleteFilter.pincode = { $in: scopePins };
+    const queryFilter = { locationId: ctx.location._id, categoryId: catObjId, pincode: { $in: scopePins } };
+    if (rulesToInsert.length) {
+      await CommissionModel.bulkWrite(rulesToInsert.map(rule => ({
+        updateOne: {
+          filter: { ...queryFilter, pincode: rule.pincode, unit: rule.unit },
+          update: { $set: { ...rule, commissionStatus: 'Active' } },
+          upsert: true
+        }
+      })));
     }
-    await CommissionModel.deleteMany(deleteFilter);
-
-    if (rulesToInsert.length > 0) {
-      await CommissionModel.insertMany(rulesToInsert, { ordered: false });
-    }
-
-    // Recalculate ONLY this category's products in THIS exact tenant DB
-    const { applyCommissionToAllProducts } = require('./products');
-    const syncResult = await applyCommissionToAllProducts(req, {
-      categoryId,
-      connection: ctx.conn,
-      locationDoc: ctx.location
+    await CommissionModel.deleteMany({
+      ...queryFilter,
+      ...(rulesToInsert.length && { $nor: rulesToInsert.map(({ unit, pincode }) => ({ unit, pincode })) })
     });
 
-    const queryFilter = {
-      categoryId: catObjId,
-      ...(scopePins.length === 1
-        ? { pincode: scopePins[0] }
-        : (scopePins.length > 1 ? { pincode: { $in: scopePins } } : {}))
-    };
     const updated = await CommissionModel.find(queryFilter).lean();
     const scopeLabel = scopePins.length === 1
       ? ` (${scopePins[0]})`
@@ -288,7 +265,7 @@ router.put('/category/:categoryId', protect, async (req, res) => {
       pincode: scopePins.length === 1 ? scopePins[0] : null,
       pincodes: scopePins,
       commissions: updated,
-      ...syncResult
+      updatedProducts: 0
     });
   } catch (error) {
     console.error('Error in PUT /api/commissions/category/:categoryId:', error);

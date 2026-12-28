@@ -1,22 +1,19 @@
 const mongoose = require('mongoose');
 const jwt = require('jsonwebtoken');
-const { connectDBByLocation } = require('../utils/db_manager');
 
 const tenantMiddleware = async (req, res, next) => {
   req.portal = req.headers['x-portal'] || 'Super Admin';
   let tenantId = req.headers['x-tenant-id'] || req.headers['x-location'] || req.headers['x-location-id'] || req.headers['x-db-name'];
-  let dbName = null;
 
   if (tenantId && ['global', 'null', 'undefined', 'all'].includes(String(tenantId).toLowerCase())) {
     req.isGlobalAccess = true;
     tenantId = null;
-  } else if (!tenantId && req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {
+  } else if (!tenantId && req.path !== '/api/b2b-delivery-address' && req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {
     try {
       const token = req.headers.authorization.split(' ')[1];
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
       if (decoded.locationId) {
         tenantId = decoded.locationId;
-        dbName = decoded.dbName;
       }
     } catch (err) {
       // Ignore token errors here, they'll be caught by 'protect' middleware if needed
@@ -26,7 +23,12 @@ const tenantMiddleware = async (req, res, next) => {
   if (tenantId) {
     try {
       // Use connectDBByLocation for consistency and hyphen support
-      const connection = await connectDBByLocation(tenantId, dbName);
+      const { resolveLocationContext } = require('../utils/aggregator');
+      const ctx = await resolveLocationContext(tenantId);
+      if (!ctx) return res.status(400).json({ message: 'Unknown or inactive location' });
+      req.branch = ctx;
+      tenantId = ctx.locationId;
+      const connection = ctx.conn;
       
       const models = {
         User: connection.models.User || connection.model('User', require('../models/User').schema),
@@ -63,7 +65,7 @@ const tenantMiddleware = async (req, res, next) => {
       req.locationId = tenantId;
       req.dbName = connection.name;
     } catch (error) {
-      console.error('[Tenant Middleware] Error switching DB:', error);
+      return res.status(503).json({ message: 'Location unavailable' });
     }
   } else {
     // Use default models
@@ -95,6 +97,12 @@ const tenantMiddleware = async (req, res, next) => {
       Setting: require('../models/Setting'),
     };
     req.isTenant = false;
+  }
+  if (req.isGlobalAccess) {
+    return require('./auth').protect(req, res, () => {
+      if (!req.globalAdmin) return res.status(403).json({ message: 'Global admin required' });
+      next();
+    });
   }
   next();
 };

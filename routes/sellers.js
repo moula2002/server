@@ -88,6 +88,7 @@ const getAllDbConnections = async (req = null) => {
 // @route   GET /api/sellers
 // @desc    Get all sellers (Admin)
 router.get('/', protect, async (req, res) => {
+  if (!req.admin || req.admin.role === 'sales') return res.status(403).json({ message: 'Admin required' });
   try {
     const { aggregateGET } = require('../utils/aggregator');
     if (!req.locationId) {
@@ -95,10 +96,9 @@ router.get('/', protect, async (req, res) => {
       return res.json(sellers);
     } else {
       const { Seller: SellerModel } = getModels(req);
-      let sellers = await SellerModel.find().select('-password');
-      if (!sellers || sellers.length === 0) {
-        sellers = await aggregateGET('Seller', req, {}, [], '-password');
-      }
+      const { isSellerAssignedToLocation } = require('../utils/sellerLocation');
+      const sellers = (await SellerModel.find().select('-password')).filter(seller =>
+        isSellerAssignedToLocation(seller, req.branch, { sellerSourceDbName: req.dbName }));
       return res.json(sellers);
     }
   } catch (error) {
@@ -136,7 +136,7 @@ const resolveLocationTarget = async (locationInput) => {
     }) || null;
   }
 
-  if (!locDoc) return null;
+  if (!locDoc || locDoc.isActive === false) return null;
   const cityClean = String(locDoc.city || '').trim().toLowerCase().replace(/\s+/g, '-');
   let targetDbName = String(locDoc.dbName || (String(locDoc.name || '').toLowerCase().startsWith('zudo-') ? locDoc.name : `zudo-${cityClean}`)).trim().toLowerCase();
   if (targetDbName === 'zudo-bangalore') targetDbName = 'zudo-bengaluru';
@@ -152,6 +152,7 @@ const resolveLocationTarget = async (locationInput) => {
 // @route   POST /api/sellers
 // @desc    Create a new seller (Admin) - supports single, multiple, or all assigned locations
 router.post('/', protect, async (req, res) => {
+  if (!req.admin || req.admin.role === 'sales') return res.status(403).json({ message: 'Admin required' });
   const {
     name, email, password, b2b, b2c, creditDays, businessName,
     status, isVerified, locationId, locationName, dbName,
@@ -189,6 +190,9 @@ router.post('/', protect, async (req, res) => {
     }
     const targetLocations = Array.from(resolvedMap.values());
 
+    if (!targetLocations.length || (!req.globalAdmin && targetLocations.some(loc => loc.locationId !== req.locationId))) {
+      return res.status(400).json({ message: 'Select an authorized active seller location' });
+    }
     if (targetLocations.length > 0) {
       // Check duplicate email across all target location DBs before writing
       const targetConnections = [];
@@ -235,29 +239,7 @@ router.post('/', protect, async (req, res) => {
       return res.status(201).json(primaryCreatedSeller);
     }
 
-    // Fallback when no explicit location was provided
-    const SellerModel = getModels(req).Seller;
-    const sellerExists = await SellerModel.findOne({ email: normalizedEmail });
-    if (sellerExists) return res.status(400).json({ message: 'Seller already exists with this email' });
-
-    const seller = await SellerModel.create({
-      name,
-      email: normalizedEmail,
-      password,
-      b2b,
-      b2c,
-      creditDays,
-      businessName,
-      storeName: businessName,
-      status,
-      isVerified,
-      locationId: locationId || req.locationId || null,
-      locationName: locationName || null,
-      dbName: dbName || req.dbName || null,
-      isProductVisible: isProductVisible !== undefined ? Boolean(isProductVisible) : true
-    });
-
-    res.status(201).json(seller);
+    return res.status(400).json({ message: 'Seller location required' });
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
@@ -566,6 +548,7 @@ router.put('/profile', protect, async (req, res) => {
 // @route   GET /api/sellers/products
 // @desc    Get seller's products
 router.get('/products', protect, async (req, res) => {
+  if (req.user.role !== 'seller' || !req.branch) return res.status(403).json({ message: 'Seller required' });
   try {
     const { Product: ProductModel } = getModels(req);
     let products = await ProductModel.find({ 
@@ -617,6 +600,8 @@ router.get('/products', protect, async (req, res) => {
 // @route   GET /api/sellers/:id/products
 // @desc    Get products uploaded by a specific seller (Admin)
 router.get('/:id/products', protect, async (req, res) => {
+  if (req.delivery) return require('./products').listProducts(req, res);
+  if (!req.admin) return res.status(403).json({ message: 'Verified delivery location required' });
   try {
     const sellerId = req.params.id;
     const mongoose = require('mongoose');
@@ -1021,6 +1006,7 @@ router.get('/pickups', protect, async (req, res) => {
 // @route   PUT /api/sellers/:id/verify
 // @desc    Verify/Approve a seller (Admin)
 router.put('/:id/verify', protect, async (req, res) => {
+  if (!req.admin || req.admin.role === 'sales') return res.status(403).json({ message: 'Admin required' });
   if (req.user?.role === 'seller') {
     return res.status(403).json({ message: 'Sellers cannot verify accounts.' });
   }
@@ -1044,6 +1030,7 @@ router.put('/:id/verify', protect, async (req, res) => {
 // @route   PUT /api/sellers/:id
 // @desc    Update a seller's details (Admin)
 router.put('/:id', protect, async (req, res) => {
+  if (!req.admin || req.admin.role === 'sales') return res.status(403).json({ message: 'Admin required' });
   if (req.user?.role === 'seller') {
     return res.status(403).json({ message: 'Sellers are not authorized to edit seller accounts.' });
   }
@@ -1077,7 +1064,7 @@ router.put('/:id', protect, async (req, res) => {
     const sellerIdStr = req.params.id;
     const sellerObjId = mongoose.Types.ObjectId.isValid(sellerIdStr) ? new mongoose.Types.ObjectId(sellerIdStr) : null;
 
-    const allConns = await getAllDbConnections(req);
+    const allConns = req.globalAdmin ? await getAllDbConnections(req) : [req.db];
     let seller = null;
     let PrimarySellerModel = null;
     let targetConn = null;
@@ -1169,7 +1156,11 @@ router.put('/:id', protect, async (req, res) => {
       }
     }
     const updatedTargetLocations = Array.from(resolvedTargetMap.values());
-    const hasLocationAssignmentUpdate = updatedTargetLocations.length > 0;
+    if (requestedLocInputs.length && !updatedTargetLocations.length) return res.status(400).json({ message: 'Invalid location' });
+    if (!req.globalAdmin && (targetConn?.name !== req.dbName || updatedTargetLocations.some(loc => loc.locationId !== req.locationId))) {
+      return res.status(403).json({ message: 'Invalid seller location' });
+    }
+    const hasLocationAssignmentUpdate = req.globalAdmin && updatedTargetLocations.length > 0;
     const assignedLocationsPayload = updatedTargetLocations.map((l) => ({
       locationId: l.locationId,
       locationName: l.locationName,
@@ -1290,8 +1281,8 @@ router.put('/:id', protect, async (req, res) => {
       }
     }
 
-    // Direct atomic updates across ALL cluster databases to guarantee 100% persistence
     for (const conn of allConns) {
+      if (!req.globalAdmin && conn.name !== req.dbName) continue;
       try {
         const fields = confirmedPickupLocation && conn.name !== targetConn?.name
           ? { ...sellerUpdateFields, pickupLocation: confirmedPickupLocation }
@@ -1473,11 +1464,12 @@ router.get('/returns', protect, async (req, res) => {
 // @route   DELETE /api/sellers/:id
 // @desc    Delete a seller (Admin)
 router.delete('/:id', protect, async (req, res) => {
+  if (!req.admin || req.admin.role === 'sales') return res.status(403).json({ message: 'Admin required' });
   try {
     const mongoose = require('mongoose');
     const sellerIdStr = req.params.id;
     const sellerObjId = mongoose.Types.ObjectId.isValid(sellerIdStr) ? new mongoose.Types.ObjectId(sellerIdStr) : null;
-    const allConns = await getAllDbConnections();
+    const allConns = req.globalAdmin ? await getAllDbConnections() : [req.db];
     for (const conn of allConns) {
       try {
         await conn.collection('sellers').deleteMany(

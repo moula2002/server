@@ -48,7 +48,7 @@ const commissionSchema = new mongoose.Schema({
   }
 }, { timestamps: true });
 
-// Enforce unique combination of category, unit, and pincode
-commissionSchema.index({ categoryId: 1, unit: 1, pincode: 1 }, { unique: true });
+// Branch-specific rules can coexist even when a collection has legacy records.
+commissionSchema.index({ locationId: 1, categoryId: 1, unit: 1, pincode: 1 }, { unique: true });
 
 module.exports = mongoose.model('Commission', commissionSchema);
