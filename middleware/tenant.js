@@ -4,10 +4,10 @@ const { connectDBByLocation } = require('../utils/db_manager');
 
 const tenantMiddleware = async (req, res, next) => {
   req.portal = req.headers['x-portal'] || 'Super Admin';
-  let tenantId = req.headers['x-tenant-id'] || req.headers['x-location'];
+  let tenantId = req.headers['x-tenant-id'] || req.headers['x-location'] || req.headers['x-location-id'] || req.headers['x-db-name'];
   let dbName = null;
 
-  if (tenantId === 'global' || tenantId === 'null' || tenantId === 'undefined') {
+  if (tenantId && ['global', 'null', 'undefined', 'all'].includes(String(tenantId).toLowerCase())) {
     req.isGlobalAccess = true;
     tenantId = null;
   } else if (!tenantId && req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {

@@ -39,8 +39,82 @@ const formatUser = (user) => ({
   businessName: user.businessName,
   businessAddress: user.businessAddress,
   pincode: user.pincode,
+  locationId: user.locationId || null,
+  locationName: user.locationName || null,
+  dbName: user.dbName || null,
   bankDetails: user.bankDetails
 });
+
+const resolveUserAuthLocation = async (req, existingUser = null) => {
+  const { resolveLocationContext } = require('../utils/aggregator');
+  const rawLoc = req.body?.locationId || req.body?.dbName || req.body?.location
+    || req.query?.locationId || req.query?.dbName || req.query?.location
+    || (!req.isGlobalAccess ? (req.headers['x-tenant-id'] || req.headers['x-location'] || req.headers['x-location-id'] || req.headers['x-db-name'] || req.locationId || req.dbName) : null)
+    || existingUser?.locationId || existingUser?.dbName || null;
+  if (!rawLoc || ['global', 'all', 'null', 'undefined'].includes(String(rawLoc).toLowerCase())) {
+    return null;
+  }
+  return resolveLocationContext(rawLoc).catch(() => null);
+};
+
+const signUserToken = (user, locCtx = null, sourceDbName = null) => {
+  const finalLocId = locCtx?.locationId || (user.locationId ? String(user.locationId) : null);
+  const finalDbName = locCtx?.dbName || user.dbName || null;
+  const homeDbName = sourceDbName || user.constructor?.db?.name || finalDbName || null;
+  const homeLocationId = (user.locationId ? String(user.locationId) : null) || finalLocId || null;
+  return jwt.sign(
+    {
+      id: user._id,
+      role: user.role,
+      tokenVersion: user.tokenVersion,
+      ...(homeLocationId ? { homeLocationId } : {}),
+      ...(homeDbName ? { homeDbName } : {}),
+      ...(finalLocId ? { locationId: finalLocId } : {}),
+      ...(finalDbName ? { dbName: finalDbName } : {})
+    },
+    process.env.JWT_SECRET,
+    { expiresIn: '30d' }
+  );
+};
+
+const getCustomerUserModel = (req) => {
+  if (req.userDb) {
+    return req.userDb.models?.User || req.userDb.model('User', User.schema);
+  }
+  return req.models?.User || User;
+};
+
+const findUserAcrossTenantsByEmail = async (emailQuery, role, primaryUserModel) => {
+  const checkedDbs = new Set();
+  if (primaryUserModel?.db?.name) checkedDbs.add(primaryUserModel.db.name);
+
+  if (mongoose.connection?.readyState === 1 && !checkedDbs.has(mongoose.connection.name)) {
+    checkedDbs.add(mongoose.connection.name);
+    const DefUser = mongoose.models.User || mongoose.model('User', User.schema);
+    const found = await DefUser.findOne({ email: emailQuery, role });
+    if (found) return { user: found, sourceDbName: mongoose.connection.name };
+  }
+
+  try {
+    const { resolveLocationDbName } = require('../utils/aggregator');
+    const centralConn = await getCentralConn();
+    const CentralLocation = centralConn.models.Location || centralConn.model('Location', Location.schema);
+    const activeLocs = await CentralLocation.find({ isActive: { $ne: false } }).lean();
+    for (const loc of activeLocs) {
+      const dbName = resolveLocationDbName(loc);
+      if (!dbName || checkedDbs.has(dbName)) continue;
+      checkedDbs.add(dbName);
+      try {
+        const tenantConn = await connectDBByLocation(loc._id.toString(), dbName);
+        const TenantUser = tenantConn.models.User || tenantConn.model('User', User.schema);
+        const found = await TenantUser.findOne({ email: emailQuery, role });
+        if (found) return { user: found, sourceDbName: tenantConn.name };
+      } catch (e) {}
+    }
+  } catch (e) {}
+
+  return null;
+};
 
 const getSalesAssociateForUser = async (req, user) => {
   if (!user || user.role !== 'b2b') return null;
@@ -319,7 +393,10 @@ router.post('/login', async (req, res) => {
 router.post('/register', async (req, res) => {
   try {
     const { name, email, password, role, phone, businessName, gstNumber, panNumber, aadhaarNumber, gstPdf, storePic, pincode } = req.body;
-    const UserModel = req.models.User;
+    const locCtx = await resolveUserAuthLocation(req);
+    const UserModel = (!req.isTenant && locCtx?.conn)
+      ? (locCtx.conn.models.User || locCtx.conn.model('User', User.schema))
+      : req.models.User;
     const deliveryAddress = role === 'b2b' ? parseAddress(req.body.deliveryAddress) : null;
     const deliveryPhone = role === 'b2b' ? parsePhone(phone) : null;
     if (role === 'b2b' && (!deliveryAddress || !deliveryPhone)) {
@@ -335,6 +412,11 @@ router.post('/register', async (req, res) => {
       panNumber: panNumber || '', aadhaarNumber: aadhaarNumber || '',
       gstPdf: gstPdf || '', storePic: storePic || '',
       pincode: deliveryAddress?.pincode || pincode || '',
+      ...(locCtx ? {
+        locationId: locCtx.locationId,
+        locationName: locCtx.location?.city || null,
+        dbName: locCtx.dbName
+      } : {}),
       ...(deliveryAddress ? {
         businessAddress: deliveryAddress.address,
         city: deliveryAddress.city,
@@ -348,7 +430,7 @@ router.post('/register', async (req, res) => {
     user.tokenVersion = (user.tokenVersion || 0) + 1;
     await user.save();
 
-    const token = jwt.sign({ id: user._id, tokenVersion: user.tokenVersion }, process.env.JWT_SECRET, { expiresIn: '30d' });
+    const token = signUserToken(user, locCtx, UserModel.db?.name || locCtx?.dbName || null);
     const salesAssociate = await getSalesAssociateForUser(req, user);
     res.status(201).json({
       token,
@@ -367,19 +449,37 @@ router.post('/user-login', async (req, res) => {
   const { email, password, role } = req.body;
   try {
     const targetRole = role || 'b2c';
-    const UserModel = req.models.User;
+    const locCtx = await resolveUserAuthLocation(req);
+    const UserModel = (!req.isTenant && locCtx?.conn)
+      ? (locCtx.conn.models.User || locCtx.conn.model('User', User.schema))
+      : req.models.User;
     const emailToSearch = email.trim().toLowerCase();
 
     console.log(`[User Login] Role: ${targetRole}, Email: ${emailToSearch}`);
-    const user = await UserModel.findOne({
-      email: new RegExp(`^${emailToSearch}$`, 'i'),
+    const emailRegex = new RegExp(`^${emailToSearch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+    let user = await UserModel.findOne({
+      email: emailRegex,
       role: targetRole
     });
+    let userSourceDbName = UserModel.db?.name || null;
+
+    if (!user) {
+      const crossFound = await findUserAcrossTenantsByEmail(emailRegex, targetRole, UserModel);
+      if (crossFound) {
+        user = crossFound.user;
+        userSourceDbName = crossFound.sourceDbName;
+      }
+    }
 
     if (user && (await user.comparePassword(password))) {
       user.tokenVersion = (user.tokenVersion || 0) + 1;
+      if (locCtx) {
+        user.locationId = locCtx.locationId;
+        user.locationName = locCtx.location?.city || user.locationName || null;
+        user.dbName = locCtx.dbName;
+      }
       await user.save();
-      const token = jwt.sign({ id: user._id, tokenVersion: user.tokenVersion }, process.env.JWT_SECRET, { expiresIn: '30d' });
+      const token = signUserToken(user, locCtx, userSourceDbName);
       const salesAssociate = await getSalesAssociateForUser(req, user);
       res.json({
         token,
@@ -413,7 +513,7 @@ router.get('/profile', protect, async (req, res) => {
       account = await req.models.Seller.findById(req.user._id).select('-password');
       if (account) return res.json(account);
     } else {
-      const UserModel = req.models.User;
+      const UserModel = getCustomerUserModel(req);
       account = await UserModel.findById(req.user._id).select('-password');
       if (account) {
         const formatted = formatUser(account);
@@ -944,7 +1044,7 @@ router.put('/profile', protect, async (req, res) => {
         });
       }
     } else {
-      const UserModel = req.models.User;
+      const UserModel = getCustomerUserModel(req);
       const user = await UserModel.findById(req.user._id);
       if (user) {
         if (user.role === 'b2b' && req.body.savedAddresses !== undefined) {
@@ -962,12 +1062,22 @@ router.put('/profile', protect, async (req, res) => {
         if (req.body.password) {
           user.password = req.body.password;
         }
+        let updatedLocCtx = null;
+        if (req.body.locationId || req.body.dbName || req.body.location) {
+          updatedLocCtx = await resolveUserAuthLocation(req, user);
+          if (updatedLocCtx) {
+            user.locationId = updatedLocCtx.locationId;
+            user.locationName = updatedLocCtx.location?.city || user.locationName || null;
+            user.dbName = updatedLocCtx.dbName;
+          }
+        }
 
         const updatedUser = await user.save();
         const formatted = formatUser(updatedUser);
         const salesAssociate = await getSalesAssociateForUser(req, updatedUser);
         return res.json({
           ...formatted,
+          ...(updatedLocCtx ? { token: signUserToken(updatedUser, updatedLocCtx, UserModel.db?.name || null) } : {}),
           salesAssociate
         });
       }
@@ -983,8 +1093,24 @@ router.post('/google-login', async (req, res) => {
   const { name, email, profilePicture, role } = req.body;
   const targetRole = role || 'b2c';
   try {
-    const UserModel = req.models.User;
+    const locCtx = await resolveUserAuthLocation(req);
+    const UserModel = (!req.isTenant && locCtx?.conn)
+      ? (locCtx.conn.models.User || locCtx.conn.model('User', User.schema))
+      : req.models.User;
     let user = await UserModel.findOne({ email, role: targetRole });
+    let userSourceDbName = UserModel.db?.name || null;
+
+    if (!user) {
+      const crossFound = await findUserAcrossTenantsByEmail(
+        new RegExp(`^${String(email || '').trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i'),
+        targetRole,
+        UserModel
+      );
+      if (crossFound) {
+        user = crossFound.user;
+        userSourceDbName = crossFound.sourceDbName;
+      }
+    }
 
     if (!user) {
       if (targetRole === 'b2b') {
@@ -997,14 +1123,25 @@ router.post('/google-login', async (req, res) => {
         profilePicture,
         role: targetRole,
         password: Math.random().toString(36).slice(-10),
-        isWaitingApproval: false
+        isWaitingApproval: false,
+        ...(locCtx ? {
+          locationId: locCtx.locationId,
+          locationName: locCtx.location?.city || null,
+          dbName: locCtx.dbName
+        } : {})
       });
+      userSourceDbName = UserModel.db?.name || locCtx?.dbName || null;
     }
 
     user.tokenVersion = (user.tokenVersion || 0) + 1;
+    if (locCtx) {
+      user.locationId = locCtx.locationId;
+      user.locationName = locCtx.location?.city || user.locationName || null;
+      user.dbName = locCtx.dbName;
+    }
     await user.save();
 
-    const token = jwt.sign({ id: user._id, tokenVersion: user.tokenVersion }, process.env.JWT_SECRET, { expiresIn: '30d' });
+    const token = signUserToken(user, locCtx, userSourceDbName);
     const salesAssociate = await getSalesAssociateForUser(req, user);
     res.json({
       token,
@@ -1021,7 +1158,7 @@ router.post('/google-login', async (req, res) => {
 // @route   GET /api/auth/addresses
 router.get('/addresses', protect, async (req, res) => {
   try {
-    const UserModel = req.models?.User || User;
+    const UserModel = getCustomerUserModel(req);
     const user = await UserModel.findById(req.user._id);
     if (!user) return res.status(404).json({ message: 'User not found' });
     res.json(formatSavedAddresses(user));
@@ -1033,7 +1170,7 @@ router.get('/addresses', protect, async (req, res) => {
 // @route   POST /api/auth/addresses
 router.post('/addresses', protect, async (req, res) => {
   try {
-    const UserModel = req.models?.User || User;
+    const UserModel = getCustomerUserModel(req);
     const user = await UserModel.findById(req.user._id);
     if (!user) return res.status(404).json({ message: 'User not found' });
     if (user.role === 'b2b') {
@@ -1058,7 +1195,7 @@ router.post('/addresses', protect, async (req, res) => {
 // @route   DELETE /api/auth/addresses/:id
 router.delete('/addresses/:id', protect, async (req, res) => {
   try {
-    const UserModel = req.models?.User || User;
+    const UserModel = getCustomerUserModel(req);
     const user = await UserModel.findById(req.user._id);
     if (!user) return res.status(404).json({ message: 'User not found' });
     if (user.role === 'b2b') {

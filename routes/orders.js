@@ -27,6 +27,11 @@ const {
   normalizeUnit
 } = require('../utils/pricing');
 const {
+  buildTargetLocation,
+  matchesLocationEntry,
+  isSellerAssignedToLocation
+} = require('../utils/sellerLocation');
+const {
   generate6DigitOTP,
   prepareOrderDeliveryOtp,
   canResendDeliveryOtp,
@@ -426,6 +431,119 @@ router.get('/:id/driver-location', protect, async (req, res) => {
   }
 });
 
+const resolveStrictCustomerOrderContext = async (req) => {
+  const { resolveLocationContext } = require('../utils/aggregator');
+  const isAdminOrSales = Boolean(
+    (req.admin && req.admin.role) ||
+    (req.user && ['sales', 'super_admin', 'superadmin', 'normal_admin', 'manager', 'logistics', 'accounting', 'b2b_admin'].includes(req.user.role))
+  );
+
+  if (req.isGlobalAccess && !isAdminOrSales) {
+    return {
+      error: {
+        status: 400,
+        message: 'A specific delivery location must be selected before validating or placing an order.'
+      }
+    };
+  }
+
+  const rawLoc = (req.locationId && !req.isGlobalAccess)
+    ? req.locationId
+    : (req.body?.locationId || req.body?.dbName || req.body?.location || req.query?.locationId || req.query?.dbName || req.query?.location || null);
+
+  let ctx = null;
+  if (rawLoc && !['global', 'all', 'null', 'undefined', 'zudodb'].includes(String(rawLoc).toLowerCase())) {
+    try {
+      ctx = await resolveLocationContext(rawLoc);
+    } catch (e) {}
+  }
+
+  if (!isAdminOrSales) {
+    const hasTenantScope = Boolean(
+      ctx ||
+      (req.locationId && !req.isGlobalAccess) ||
+      (req.db && req.db !== mongoose.connection)
+    );
+    if (!hasTenantScope) {
+      return {
+        error: {
+          status: 400,
+          message: 'Please select a valid delivery location before placing an order.'
+        }
+      };
+    }
+  }
+
+  const activeDbName = ctx?.dbName || req.dbName || req.db?.name || mongoose.connection.name;
+  const targetLocation = buildTargetLocation({
+    location: ctx?.location || null,
+    locationId: ctx?.locationId || req.locationId || null,
+    dbName: activeDbName,
+    name: ctx?.dbName || req.dbName || null
+  });
+
+  return {
+    ctx,
+    isAdminOrSales,
+    activeDbName,
+    targetLocation
+  };
+};
+
+const validateProductForOrderLocation = async (productData, targetLocation, activeDbName, SellerModel, dbConn) => {
+  if (!productData) {
+    return { ok: false, status: 404, message: 'Product not found' };
+  }
+  if (productData.isProductVisible === false) {
+    return { ok: false, status: 400, message: `Product "${productData.name}" is currently unavailable.` };
+  }
+
+  const pSellerRaw = productData.sellerId?._id || productData.sellerId || productData.seller?._id || productData.seller;
+  const pSellerIdStr = pSellerRaw ? String(pSellerRaw).trim() : '';
+
+  if (pSellerIdStr) {
+    let sellerDoc = null;
+    if (mongoose.Types.ObjectId.isValid(pSellerIdStr)) {
+      const sellerObjId = new mongoose.Types.ObjectId(pSellerIdStr);
+      sellerDoc = await SellerModel.findById(sellerObjId)
+        .select('isProductVisible locationId locationName dbName assignedLocations name storeName businessName')
+        .lean();
+      if (!sellerDoc && dbConn?.collection) {
+        sellerDoc = await dbConn.collection('sellers').findOne({ _id: sellerObjId });
+      }
+    }
+    if (!sellerDoc) {
+      return {
+        ok: false,
+        status: 400,
+        message: `Product "${productData.name}" is unavailable because its seller is not registered in the selected location.`
+      };
+    }
+    if (sellerDoc.isProductVisible === false) {
+      return {
+        ok: false,
+        status: 400,
+        message: `Product "${productData.name}" is currently unavailable.`
+      };
+    }
+    if (!isSellerAssignedToLocation(sellerDoc, targetLocation, { sellerSourceDbName: activeDbName })) {
+      return {
+        ok: false,
+        status: 400,
+        message: `Product "${productData.name}" belongs to a seller from another location and cannot be ordered here.`
+      };
+    }
+  } else if (productData.locationId && !matchesLocationEntry(productData.locationId, targetLocation)) {
+    return {
+      ok: false,
+      status: 400,
+      message: `Product "${productData.name}" is not available in your selected location.`
+    };
+  }
+
+  return { ok: true };
+};
+
 // @route   POST /api/orders/validate-cart
 // @desc    Validate cart quantities against MongoDB stock and seller Maximum Order Quantity (MOQ)
 // @access  Public or Private (Customer & Admin)
@@ -436,7 +554,19 @@ router.post('/validate-cart', async (req, res) => {
       return res.status(400).json({ message: 'Cart items are required for validation', valid: false });
     }
 
-    const { Product: ProductModel } = getModels(req);
+    const orderCtx = await resolveStrictCustomerOrderContext(req);
+    if (orderCtx.error) {
+      return res.status(orderCtx.error.status).json({ message: orderCtx.error.message, valid: false });
+    }
+
+    const scopedModels = (!req.isTenant && orderCtx.ctx?.conn)
+      ? {
+          Product: orderCtx.ctx.conn.models.Product || orderCtx.ctx.conn.model('Product', Product.schema),
+          Seller: orderCtx.ctx.conn.models.Seller || orderCtx.ctx.conn.model('Seller', Seller.schema)
+        }
+      : getModels(req);
+    const { Product: ProductModel, Seller: SellerModel } = scopedModels;
+    const activeDbConn = ProductModel.db || orderCtx.ctx?.conn || req.db || mongoose.connection;
 
     // Calculate combined quantity per product across variants or separate lines
     const combinedProductQuantities = {};
@@ -463,6 +593,18 @@ router.post('/validate-cart', async (req, res) => {
       const productData = await ProductModel.findById(pId);
       if (!productData) {
         errors.push({ productId: pId, message: `Product not found: ${item.name || pId}` });
+        continue;
+      }
+
+      const locCheck = await validateProductForOrderLocation(
+        productData,
+        orderCtx.targetLocation,
+        orderCtx.activeDbName,
+        SellerModel,
+        activeDbConn
+      );
+      if (!locCheck.ok) {
+        errors.push({ productId: pId, productName: productData.name, message: locCheck.message });
         continue;
       }
 
@@ -572,7 +714,21 @@ const handleCreateOrder = async (req, res, options = {}) => {
       return res.status(400).json({ message: 'No order items' });
     }
 
-    const { Product: ProductModel, Seller: SellerModel, Order: OrderModel } = getModels(req);
+    const orderCtx = await resolveStrictCustomerOrderContext(req);
+    if (orderCtx.error) {
+      return res.status(orderCtx.error.status).json({ message: orderCtx.error.message });
+    }
+
+    const scopedModels = (!req.isTenant && orderCtx.ctx?.conn)
+      ? {
+          Product: orderCtx.ctx.conn.models.Product || orderCtx.ctx.conn.model('Product', Product.schema),
+          Seller: orderCtx.ctx.conn.models.Seller || orderCtx.ctx.conn.model('Seller', Seller.schema),
+          Order: orderCtx.ctx.conn.models.Order || orderCtx.ctx.conn.model('Order', Order.schema),
+          Counter: orderCtx.ctx.conn.models.Counter || orderCtx.ctx.conn.model('Counter', Counter.schema)
+        }
+      : getModels(req);
+    const { Product: ProductModel, Seller: SellerModel, Order: OrderModel } = scopedModels;
+    const activeDbConn = ProductModel.db || orderCtx.ctx?.conn || req.db || mongoose.connection;
 
     // Resolve target B2B user and their role for pricing if placing on behalf by Sales Associate
     let targetUserId = req.user._id;
@@ -663,6 +819,16 @@ const handleCreateOrder = async (req, res, options = {}) => {
       const productData = await ProductModel.findById(pId);
       if (!productData) {
         return res.status(404).json({ message: `Product not found: ${item.name || pId}` });
+      }
+      const locCheck = await validateProductForOrderLocation(
+        productData,
+        orderCtx.targetLocation,
+        orderCtx.activeDbName,
+        SellerModel,
+        activeDbConn
+      );
+      if (!locCheck.ok) {
+        return res.status(locCheck.status).json({ message: locCheck.message });
       }
       validatedProducts.set(pId, productData);
 
@@ -1028,7 +1194,7 @@ const handleCreateOrder = async (req, res, options = {}) => {
     const totalCommissionCollectedRounded = round2(totalCommissionCollected);
     const totalGstCollectedRounded = round2(totalGstCollected);
 
-    const { Counter: CounterModel } = getModels(req);
+    const CounterModel = scopedModels.Counter || getModels(req).Counter;
     const orderNumber = await getNextOrderNumber(CounterModel, OrderModel);
     const { invoiceSequence, orderRef, invoiceNumber } = await assignInvoiceDetails(OrderModel);
 
@@ -2959,7 +3125,7 @@ router.post('/admin/create', protect, async (req, res) => {
     const totalCommissionCollectedRounded = round2(totalCommissionCollected);
     const totalGstCollectedRounded = round2(totalGstCollected);
 
-    const { Counter: CounterModel } = getModels(req);
+    const CounterModel = scopedModels.Counter || getModels(req).Counter;
     const adminOrderNumber = await getNextOrderNumber(CounterModel, OrderModel);
     const { invoiceSequence: adminInvSeq, orderRef: adminOrdRef, invoiceNumber: adminInvNum } = await assignInvoiceDetails(OrderModel);
 

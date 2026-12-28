@@ -17,6 +17,11 @@ const {
   convertMeasurement,
   normalizeUnit
 } = require('../utils/pricing');
+const {
+  buildTargetLocation,
+  matchesLocationEntry,
+  isSellerAssignedToLocation
+} = require('../utils/sellerLocation');
 
 // Helper to get models from req
 const { getModel } = require('../utils/model_loader');
@@ -389,16 +394,34 @@ const resolveProductRequestContext = async (req, overrideConn = null, overrideLo
       decoded = jwt.verify(token, process.env.JWT_SECRET);
       if (decoded && decoded.id) {
         const Admin = require('../models/Admin');
-        const adminAcc = await Admin.findById(decoded.id);
+        let adminAcc = await Admin.findById(decoded.id);
+        if (!adminAcc) {
+          try {
+            const { getCentralConn } = require('../utils/aggregator');
+            const centralConn = await getCentralConn();
+            const CentralAdmin = centralConn.models.Admin || centralConn.model('Admin', Admin.schema);
+            adminAcc = await CentralAdmin.findById(decoded.id);
+          } catch (ce) {}
+        }
+        if (!adminAcc && req.db && req.db !== mongoose.connection) {
+          try {
+            const TenantAdmin = req.db.models?.Admin || req.db.model('Admin', Admin.schema);
+            adminAcc = await TenantAdmin.findById(decoded.id);
+          } catch (te) {}
+        }
         if (adminAcc) isAdmin = true;
       }
     } catch (e) {}
   }
 
   let ctx = null;
+  const queryLoc = req.query.locationId || req.query.location || req.query.dbName || null;
+  const headerLoc = req.headers['x-tenant-id'] || req.headers['x-location'] || req.headers['x-location-id'] || req.headers['x-db-name'] || null;
   const rawLoc = overrideLocation
     ? (overrideLocation._id || overrideLocation)
-    : ((req.locationId && !req.isGlobalAccess) ? req.locationId : (req.query.locationId || req.body?.locationId || overrideConn?.name || null));
+    : ((req.locationId && !req.isGlobalAccess)
+      ? req.locationId
+      : (queryLoc || (!req.isGlobalAccess ? (headerLoc || req.body?.locationId || decoded?.locationId || decoded?.dbName) : null) || overrideConn?.name || null));
 
   if (rawLoc && !['global', 'all', 'null', 'undefined', 'zudodb'].includes(String(rawLoc).toLowerCase())) {
     ctx = await resolveLocationContext(rawLoc);
@@ -406,20 +429,29 @@ const resolveProductRequestContext = async (req, overrideConn = null, overrideLo
 
   const resolvedConn = overrideConn || ctx?.conn || req.db || mongoose.connection;
   const resolvedLocation = ctx?.location || overrideLocation || null;
-  const canonicalLocationId = ctx?.locationId || (overrideLocation?._id ? String(overrideLocation._id) : null);
+  let canonicalLocationId = ctx?.locationId || (overrideLocation?._id ? String(overrideLocation._id) : null);
 
   let rawPin = req.headers['x-pincode'] || req.query.pincode || req.body?.pincode || '';
   rawPin = String(rawPin || '').trim();
 
-  if (!rawPin && !isAdmin && decoded?.id && resolvedConn) {
+  if (!isAdmin && decoded?.id && resolvedConn) {
     try {
       const UserModel = resolvedConn.models?.User || resolvedConn.model('User', require('../models/User').schema);
-      const userDoc = await UserModel.findById(decoded.id).select('pincode b2bDeliveryAddress savedAddresses').lean();
+      const userDoc = await UserModel.findById(decoded.id).select('pincode b2bDeliveryAddress savedAddresses locationId dbName').lean();
       if (userDoc) {
-        const defAddr = Array.isArray(userDoc.savedAddresses)
-          ? (userDoc.savedAddresses.find(a => a?.isDefault) || userDoc.savedAddresses[0])
-          : null;
-        rawPin = String(userDoc.b2bDeliveryAddress?.pincode || userDoc.pincode || defAddr?.pincode || '').trim();
+        if (!rawPin) {
+          const defAddr = Array.isArray(userDoc.savedAddresses)
+            ? (userDoc.savedAddresses.find(a => a?.isDefault) || userDoc.savedAddresses[0])
+            : null;
+          rawPin = String(userDoc.b2bDeliveryAddress?.pincode || userDoc.pincode || defAddr?.pincode || '').trim();
+        }
+        if (!ctx && !req.locationId && !req.isGlobalAccess && !overrideLocation && (userDoc.locationId || userDoc.dbName)) {
+          const userCtx = await resolveLocationContext(userDoc.locationId || userDoc.dbName);
+          if (userCtx) {
+            ctx = userCtx;
+            canonicalLocationId = userCtx.locationId;
+          }
+        }
       }
     } catch (e) {}
   }
@@ -475,7 +507,10 @@ const listProducts = async (req, res, localOnly = false) => {
     }
 
     if (!req.locationId && !ctx && !localOnly) {
-      // Global Access - Aggregate from all active tenant databases!
+      if (!isAdmin) {
+        return res.json([]);
+      }
+      // Global Access (Admin only) - Aggregate from all active tenant databases!
       const { aggregateGET, getActivePincodesForLocation, resolveLocationDbName } = require('../utils/aggregator');
       const { connectDBByLocation } = require('../utils/db_manager');
       const products = await aggregateGET('Product', req, filter, ['categoryId', 'subCategoryId']);
@@ -506,7 +541,7 @@ const listProducts = async (req, res, localOnly = false) => {
             const TargetSeller = tenantConn.models.Seller || tenantConn.model('Seller', require('../models/Seller').schema);
             const TargetUser = tenantConn.models.User || tenantConn.model('User', require('../models/User').schema);
             const [sDocs, uDocs] = await Promise.all([
-              TargetSeller.find({ _id: { $in: validObjIds } }).select('businessName storeName name gstNumber panNumber isProductVisible').lean(),
+              TargetSeller.find({ _id: { $in: validObjIds } }).select('businessName storeName name gstNumber panNumber isProductVisible locationId locationName dbName assignedLocations').lean(),
               TargetUser.find({ _id: { $in: validObjIds } }).select('businessName name gstNumber').lean()
             ]);
             uDocs.forEach(u => sMap.set(String(u._id), u));
@@ -587,6 +622,7 @@ const listProducts = async (req, res, localOnly = false) => {
 
       // Batch seller lookup to avoid N+1 DB roundtrips
       const sellerMap = new Map();
+      const sellerCollectionMap = new Map();
       const uniqueSellerObjIds = Array.from(new Set(products.map(p => p.sellerId ? String(p.sellerId) : '').filter(id => mongoose.Types.ObjectId.isValid(id))))
         .map(id => new mongoose.Types.ObjectId(id));
 
@@ -594,19 +630,33 @@ const listProducts = async (req, res, localOnly = false) => {
         try {
           const db = Product.db || mongoose.connection.db;
           const [sDocs, rawSellers, uDocs] = await Promise.all([
-            Seller.find({ _id: { $in: uniqueSellerObjIds } }).select('businessName storeName name gstNumber panNumber isProductVisible').lean(),
+            Seller.find({ _id: { $in: uniqueSellerObjIds } }).select('businessName storeName name gstNumber panNumber isProductVisible locationId locationName dbName assignedLocations').lean(),
             db.collection('sellers').find({ _id: { $in: uniqueSellerObjIds } }).toArray(),
             User.find({ _id: { $in: uniqueSellerObjIds } }).select('businessName name gstNumber').lean()
           ]);
           uDocs.forEach(u => sellerMap.set(String(u._id), u));
-          rawSellers.forEach(s => sellerMap.set(String(s._id), s));
-          sDocs.forEach(s => sellerMap.set(String(s._id), s));
+          rawSellers.forEach(s => {
+            sellerMap.set(String(s._id), s);
+            sellerCollectionMap.set(String(s._id), s);
+          });
+          sDocs.forEach(s => {
+            sellerMap.set(String(s._id), s);
+            sellerCollectionMap.set(String(s._id), s);
+          });
         } catch (e) {
           console.error('Error batch fetching sellers for products:', e);
         }
       }
 
       const activeLocId = reqCtx.locationId || ctx?.locationId || null;
+      const scopedDbName = Product.db?.name || ctx?.dbName || req.dbName || mongoose.connection.name;
+      const targetLocation = buildTargetLocation({
+        location: ctx?.location || reqCtx.location,
+        locationId: activeLocId || req.locationId,
+        dbName: scopedDbName,
+        name: ctx?.dbName || req.dbName
+      });
+
       productsWithSeller = products.map((p) => {
         let enriched = { ...p, sellerName: 'Zudo Official' };
 
@@ -655,6 +705,26 @@ const listProducts = async (req, res, localOnly = false) => {
         }
         return priced;
       });
+
+      if (!isAdmin) {
+        productsWithSeller = productsWithSeller.filter((p) => {
+          if (p.isProductVisible === false) return false;
+          if (p.sellerId?.isProductVisible === false) return false;
+          const pSellerIdStr = p.sellerId?._id
+            ? String(p.sellerId._id)
+            : (p.sellerId ? String(p.sellerId) : (p.seller?._id ? String(p.seller._id) : ''));
+
+          if (pSellerIdStr) {
+            const sellerDoc = sellerCollectionMap.get(pSellerIdStr);
+            if (!isSellerAssignedToLocation(sellerDoc, targetLocation, { sellerSourceDbName: scopedDbName })) {
+              return false;
+            }
+          } else if (p.locationId && !matchesLocationEntry(p.locationId, targetLocation)) {
+            return false;
+          }
+          return true;
+        });
+      }
     }
 
     if (!isAdmin) {
@@ -1140,11 +1210,46 @@ router.post('/', protect, upload.fields([{ name: 'image', maxCount: 3 }, { name:
       }
 
       if (targetBranches.length > 0) {
+        let eligibleBranches = targetBranches;
+        if (sellerId) {
+          eligibleBranches = [];
+          const disallowedCities = [];
+          for (const branch of targetBranches) {
+            const { loc, dbName, conn } = branch;
+            const BranchSeller = conn.models.Seller || conn.model('Seller', require('../models/Seller').schema);
+            let bSel = null;
+            try {
+              bSel = await BranchSeller.findById(sellerId).select('businessName storeName name isProductVisible customUnits locationId locationName dbName assignedLocations').lean();
+            } catch (e) {}
+            const isAssigned = bSel && isSellerAssignedToLocation(
+              bSel,
+              { location: loc, locationId: loc._id, dbName, city: loc.city, name: loc.name },
+              { sellerSourceDbName: conn.name }
+            );
+            if (isAssigned) {
+              eligibleBranches.push(branch);
+            } else {
+              disallowedCities.push(loc?.city || dbName);
+            }
+          }
+
+          if (!wantAllBranches && disallowedCities.length > 0) {
+            return res.status(400).json({
+              message: `Selected seller is not assigned to: ${disallowedCities.join(', ')}`
+            });
+          }
+          if (eligibleBranches.length === 0) {
+            return res.status(400).json({
+              message: 'Selected seller is not assigned to any active branch location.'
+            });
+          }
+        }
+
         const sharedProductId = new mongoose.Types.ObjectId();
         let primaryCreated = null;
         const createdBranches = [];
 
-        for (const { loc, dbName, conn } of targetBranches) {
+        for (const { loc, dbName, conn } of eligibleBranches) {
           const BranchProduct = conn.models.Product || conn.model('Product', require('../models/Product').schema);
           const BranchSeller = conn.models.Seller || conn.model('Seller', require('../models/Seller').schema);
           const BranchUser = conn.models.User || conn.model('User', require('../models/User').schema);
@@ -1273,6 +1378,19 @@ router.post('/', protect, upload.fields([{ name: 'image', maxCount: 3 }, { name:
           branchNames: createdBranches.map(b => b.city).filter(Boolean),
           locationName: createdBranches.map(b => b.city).filter(Boolean).join(', ')
         });
+      }
+    }
+
+    if (sellerId && req.locationId && !req.isGlobalAccess) {
+      const scopedSeller = await Seller.findById(sellerId)
+        .select('locationId locationName dbName assignedLocations')
+        .lean();
+      const singleTargetLoc = buildTargetLocation({
+        locationId: req.locationId,
+        dbName: Product.db?.name || req.dbName
+      });
+      if (!scopedSeller || !isSellerAssignedToLocation(scopedSeller, singleTargetLoc, { sellerSourceDbName: Product.db?.name || req.dbName })) {
+        return res.status(400).json({ message: 'Selected seller is not assigned to this location.' });
       }
     }
 
@@ -1799,18 +1917,29 @@ router.get('/:id', async (req, res) => {
       return res.status(400).json({ message: 'Invalid product ID' });
     }
 
+    const callerCtx = await resolveProductRequestContext(req);
+    const isAdmin = callerCtx.isAdmin;
+    const isSellerCaller = callerCtx.decoded?.role === 'seller';
+    const hasSelectedLocation = Boolean((req.locationId && !req.isGlobalAccess) || callerCtx.ctx);
+
+    if (!isAdmin && !isSellerCaller && !hasSelectedLocation) {
+      return res.status(404).json({ message: 'Product not found' });
+    }
+
     let productConn = null;
-    let { Product } = getModels(req);
-    let product = await Product.findById(id)
+    const targetProductModel = callerCtx.ctx?.conn
+      ? (callerCtx.ctx.conn.models.Product || callerCtx.ctx.conn.model('Product', require('../models/Product').schema))
+      : getModels(req).Product;
+    let product = await targetProductModel.findById(id)
       .populate('categoryId')
       .populate('subCategoryId')
       .lean();
     if (product) {
-      productConn = Product.db || req.db || mongoose.connection;
+      productConn = targetProductModel.db || callerCtx.ctx?.conn || req.db || mongoose.connection;
     }
 
-    // Cross-tenant fallback lookup if not found in current scoped tenant DB
-    if (!product) {
+    // Cross-tenant fallback lookup only for Admin/Seller when no specific location was requested
+    if (!product && (isAdmin || (!hasSelectedLocation && isSellerCaller))) {
       const crossTenant = await findProductAcrossTenants(id, req, true);
       if (crossTenant) {
         product = crossTenant.product;
@@ -1820,8 +1949,7 @@ router.get('/:id', async (req, res) => {
 
     if (!product) return res.status(404).json({ message: 'Product not found' });
 
-    const reqCtx = await resolveProductRequestContext(req, productConn, product.locationId || null);
-    let isAdmin = reqCtx.isAdmin;
+    const reqCtx = await resolveProductRequestContext(req, productConn, product.locationId || callerCtx.location || null);
     let isSellerOwner = false;
     if (reqCtx.decoded?.id && product.sellerId && String(product.sellerId) === String(reqCtx.decoded.id)) {
       isSellerOwner = true;
@@ -1833,15 +1961,19 @@ router.get('/:id', async (req, res) => {
 
     let sellerGstNumber = null;
     let sellerName = 'Zudo Official';
+    let sellerDoc = null;
 
     if (product.sellerId) {
       try {
         const ScopedSeller = productConn?.models?.Seller || getModels(req).Seller;
         const ScopedUser = productConn?.models?.User || getModels(req).User;
 
-        let seller = await ScopedSeller.findById(product.sellerId).select('businessName storeName name gstNumber panNumber');
-        if (!seller) {
-          seller = await ScopedUser.findById(product.sellerId).select('businessName name gstNumber');
+        sellerDoc = await ScopedSeller.findById(product.sellerId)
+          .select('businessName storeName name gstNumber panNumber isProductVisible locationId locationName dbName assignedLocations')
+          .lean();
+        let seller = sellerDoc;
+        if (!seller && (isAdmin || isSellerOwner)) {
+          seller = await ScopedUser.findById(product.sellerId).select('businessName name gstNumber').lean();
         }
 
         if (seller) {
@@ -1851,10 +1983,32 @@ router.get('/:id', async (req, res) => {
             _id: product.sellerId,
             businessName: sellerName,
             name: seller.name,
-            gstNumber: sellerGstNumber
+            gstNumber: sellerGstNumber,
+            isProductVisible: seller.isProductVisible
           };
         }
       } catch (e) { }
+    }
+
+    if (!isAdmin && !isSellerOwner) {
+      if (sellerDoc && sellerDoc.isProductVisible === false) {
+        return res.status(404).json({ message: 'Product not found' });
+      }
+      const targetLocation = buildTargetLocation({
+        location: callerCtx.location || reqCtx.location,
+        locationId: callerCtx.locationId || req.locationId,
+        dbName: callerCtx.ctx?.dbName || productConn?.name || req.dbName
+      });
+      const pSellerIdStr = product.sellerId?._id
+        ? String(product.sellerId._id)
+        : (product.sellerId ? String(product.sellerId) : '');
+      if (pSellerIdStr) {
+        if (!isSellerAssignedToLocation(sellerDoc, targetLocation, { sellerSourceDbName: productConn?.name })) {
+          return res.status(404).json({ message: 'Product not found' });
+        }
+      } else if (product.locationId && !matchesLocationEntry(product.locationId, targetLocation)) {
+        return res.status(404).json({ message: 'Product not found' });
+      }
     }
 
     product.sellerName = sellerName;
