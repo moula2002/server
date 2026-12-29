@@ -130,6 +130,7 @@ app.use('/api/ads', require('./routes/ads'));
 app.use('/api/feeds', require('./routes/feeds'));
 app.use('/api/commissions', require('./routes/commissions'));
 app.use('/api/coupons', require('./routes/coupons'));
+app.use('/api/district-delivery-info', require('./routes/districtDeliveryInfo'));
 app.use('/api/seller-invoices', require('./routes/sellerInvoices'));
 app.use('/api/settings', require('./routes/settings'));
 
