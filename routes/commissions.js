@@ -8,6 +8,77 @@ const getModels = (req) => req.models || {
   Category: require('../models/Category')
 };
 
+const ensuredCommissionDbKeys = new Set();
+
+/**
+ * Ensures category-scoped unique indexes ({ locationId, categoryId, unit, pincode }) on the tenant DB
+ * so the same pincode can be configured independently across multiple categories while preventing duplicates
+ * within the same category, unit, pincode, and location. Also drops stale legacy unique indexes and
+ * backfills missing locationId on legacy commission records.
+ */
+async function ensureCategoryScopedCommissionIndexes(CommissionModel, locationDoc = null) {
+  const collection = CommissionModel?.collection;
+  const dbName = CommissionModel?.db?.name || 'default';
+  const locIdStr = locationDoc?._id ? String(locationDoc._id) : '';
+  const cacheKey = `${dbName}::${locIdStr}`;
+  if (!collection || ensuredCommissionDbKeys.has(cacheKey)) return;
+
+  try {
+    const indexes = await collection.indexes().catch(() => []);
+    const desiredKeys = ['locationId', 'categoryId', 'unit', 'pincode'];
+
+    for (const idx of indexes) {
+      if (!idx || idx.name === '_id_' || !idx.unique) continue;
+      const keyFields = Object.keys(idx.key || {});
+      const isExactDesired =
+        keyFields.length === desiredKeys.length &&
+        desiredKeys.every((k, i) => keyFields[i] === k && idx.key[k] === 1);
+
+      if (!isExactDesired) {
+        await collection.dropIndex(idx.name).catch((dropErr) => {
+          console.warn(`Unable to drop legacy commission index ${idx.name} in ${dbName}:`, dropErr.message);
+        });
+      }
+    }
+
+    await collection.createIndex(
+      { locationId: 1, categoryId: 1, unit: 1, pincode: 1 },
+      { unique: true, background: true }
+    );
+
+    if (locationDoc?._id) {
+      const legacyDocs = await collection.find({
+        $or: [{ locationId: null }, { locationId: { $exists: false } }]
+      }).toArray();
+
+      for (const doc of legacyDocs) {
+        const duplicateWithLoc = await collection.findOne({
+          _id: { $ne: doc._id },
+          locationId: locationDoc._id,
+          categoryId: doc.categoryId,
+          unit: doc.unit,
+          pincode: doc.pincode
+        });
+        if (!duplicateWithLoc) {
+          await collection.updateOne(
+            { _id: doc._id },
+            {
+              $set: {
+                locationId: locationDoc._id,
+                locationName: doc.locationName || locationDoc.city
+              }
+            }
+          );
+        }
+      }
+    }
+
+    ensuredCommissionDbKeys.add(cacheKey);
+  } catch (err) {
+    console.warn(`ensureCategoryScopedCommissionIndexes warning (${dbName}):`, err.message);
+  }
+}
+
 // @route   GET /api/commissions
 // @desc    Get commissions (strictly isolated by location + optional pincode when provided)
 router.get('/', protect, async (req, res) => {
@@ -39,6 +110,7 @@ router.get('/', protect, async (req, res) => {
       if (!req.globalAdmin && ctx.locationId !== req.locationId) return res.status(403).json({ message: 'Wrong branch' });
       filter.locationId = ctx.location._id;
       const CommissionModel = ctx.conn.models.Commission || ctx.conn.model('Commission', require('../models/Commission').schema);
+      await ensureCategoryScopedCommissionIndexes(CommissionModel, ctx.location);
       const commissions = await CommissionModel.find(filter).lean();
       return res.json(commissions.map(c => ({
         ...c,
@@ -66,6 +138,9 @@ router.get('/', protect, async (req, res) => {
 router.get('/category/:categoryId', protect, async (req, res) => {
   try {
     const { categoryId } = req.params;
+    if (!categoryId || !mongoose.Types.ObjectId.isValid(categoryId)) {
+      return res.status(400).json({ message: 'Valid Category ID is required' });
+    }
     const { aggregateGET, resolveLocationContext } = require('../utils/aggregator');
     const requestedLoc = req.locationId || (req.globalAdmin ? req.query.locationId : null);
     const cleanPincode = req.query.pincode !== undefined ? String(req.query.pincode || '').trim() : '';
@@ -89,6 +164,7 @@ router.get('/category/:categoryId', protect, async (req, res) => {
       if (!req.globalAdmin && ctx.locationId !== req.locationId) return res.status(403).json({ message: 'Wrong branch' });
       filter.locationId = ctx.location._id;
       const CommissionModel = ctx.conn.models.Commission || ctx.conn.model('Commission', require('../models/Commission').schema);
+      await ensureCategoryScopedCommissionIndexes(CommissionModel, ctx.location);
       const comms = await CommissionModel.find(filter).lean();
       return res.json(comms.map(c => ({
         ...c,
@@ -149,6 +225,8 @@ router.put('/category/:categoryId', protect, async (req, res) => {
 
     const CategoryModel = ctx.conn.models.Category || ctx.conn.model('Category', require('../models/Category').schema);
     const CommissionModel = ctx.conn.models.Commission || ctx.conn.model('Commission', require('../models/Commission').schema);
+
+    await ensureCategoryScopedCommissionIndexes(CommissionModel, ctx.location);
 
     const categoryDoc = await CategoryModel.findById(categoryId).lean();
     if (!categoryDoc) {
@@ -224,17 +302,23 @@ router.put('/category/:categoryId', protect, async (req, res) => {
         return res.status(400).json({ message: 'Commission value must be a non-negative number.' });
       }
 
-      const key = `${require('../utils/pricing').normalizeUnit(unit)}:::${pin.toLowerCase()}`;
-      if (seen.has(key)) return res.status(400).json({ message: 'Duplicate commission unit' });
+      const { normalizeUnit } = require('../utils/pricing');
+      const normalizedUnit = normalizeUnit(unit) || unit.toLowerCase();
+      const key = `${normalizedUnit}:::${pin.toLowerCase()}`;
+      if (seen.has(key)) {
+        return res.status(400).json({
+          message: `Duplicate pincode rule: pincode "${pin}" with unit "${normalizedUnit}" already exists in category "${categoryDoc.name}".`
+        });
+      }
       seen.add(key);
       rulesToInsert.push({
-          categoryId: catObjId,
-          unit,
-          commissionType: comm.commissionType,
-          commissionValue: parsedVal,
-          pincode: pin,
-          locationId: ctx.location._id,
-          locationName: ctx.location.city
+        categoryId: catObjId,
+        unit: normalizedUnit,
+        commissionType: comm.commissionType,
+        commissionValue: parsedVal,
+        pincode: pin,
+        locationId: ctx.location._id,
+        locationName: ctx.location.city
       });
     }
 
@@ -269,6 +353,11 @@ router.put('/category/:categoryId', protect, async (req, res) => {
     });
   } catch (error) {
     console.error('Error in PUT /api/commissions/category/:categoryId:', error);
+    if (error?.code === 11000) {
+      return res.status(400).json({
+        message: 'Duplicate pincode rule already exists for this unit in this category.'
+      });
+    }
     res.status(500).json({ message: error.message || 'Failed to save commission rules' });
   }
 });

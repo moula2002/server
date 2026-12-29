@@ -35,6 +35,11 @@ const {
   ensureReturnCustomerOtp
 } = require('../utils/otpService');
 const { recordSellerHistoryEvent } = require('../utils/sellerHistory');
+const {
+  validateCouponForCustomer,
+  claimCouponForOrder,
+  releaseCouponForOrder
+} = require('../utils/couponService');
 
 // Helper to get models from req with fallback to global imports
 
@@ -1007,7 +1012,33 @@ const handleCreateOrder = async (req, res, options = {}) => {
     // --- End Minimum Bill Check ---
 
     const pricing = await priceOrder(targetUserRole, shippingAddress, calculatedTotal);
-    if (options.quoteOnly && targetUserRole !== 'b2b') return res.json(pricing);
+    const rawCouponCode = req.body?.couponCode || req.body?.coupon?.code || null;
+    let couponQuote = null;
+    if (rawCouponCode) {
+      const couponRes = await validateCouponForCustomer({
+        code: rawCouponCode,
+        userId: targetUserId,
+        productSubtotal: calculatedTotal,
+        now: new Date()
+      });
+      if (!couponRes.valid) {
+        return res.status(400).json({ message: couponRes.reason || 'Invalid coupon code.' });
+      }
+      couponQuote = {
+        couponId: couponRes.coupon._id,
+        code: couponRes.coupon.code,
+        discountAmount: couponRes.discountAmount,
+        originalProductSubtotal: couponRes.originalProductSubtotal,
+        finalProductSubtotal: couponRes.finalProductSubtotal,
+        finalPayableAmount: round2(couponRes.finalProductSubtotal + pricing.deliveryCharge)
+      };
+    }
+
+    const effectivePayableAmount = couponQuote ? couponQuote.finalPayableAmount : pricing.totalAmount;
+
+    if (options.quoteOnly && targetUserRole !== 'b2b') {
+      return res.json(couponQuote ? { ...pricing, ...couponQuote, totalAmount: effectivePayableAmount } : pricing);
+    }
     if (targetUserRole === 'b2b' && !isSalesOrder) {
       const customer = String(targetUserId);
       const destination = JSON.stringify([shippingAddress.address, shippingAddress.city, shippingAddress.state, shippingAddress.pincode]);
@@ -1017,7 +1048,7 @@ const handleCreateOrder = async (req, res, options = {}) => {
           customer, destination, subtotal: pricing.subtotal, deliveryCharge: pricing.deliveryCharge
         }, process.env.JWT_SECRET, { audience: 'delivery-quote', expiresIn: '15m' });
         res.set('Cache-Control', 'no-store');
-        return res.json({ ...pricing, quoteToken });
+        return res.json(couponQuote ? { ...pricing, ...couponQuote, totalAmount: effectivePayableAmount, quoteToken } : { ...pricing, quoteToken });
       }
       if (paymentMethod === 'Razorpay' && req.body.quoteToken) {
         let quote;
@@ -1032,7 +1063,10 @@ const handleCreateOrder = async (req, res, options = {}) => {
         pricing.deliveryCharge = quote.deliveryCharge;
         pricing.totalAmount = round2(pricing.subtotal + quote.deliveryCharge);
       }
-      if (totalAmount !== pricing.totalAmount ||
+      const expectedTotal = couponQuote
+        ? round2(couponQuote.finalProductSubtotal + pricing.deliveryCharge)
+        : pricing.totalAmount;
+      if (totalAmount !== expectedTotal ||
           (req.body.deliveryCharge !== undefined && req.body.deliveryCharge !== pricing.deliveryCharge)) {
         return res.status(409).json({ message: 'The payable amount changed. Review checkout before ordering.' });
       }
@@ -1086,12 +1120,47 @@ const handleCreateOrder = async (req, res, options = {}) => {
     const orderNumber = await getNextOrderNumber(CounterModel, OrderModel);
     const { invoiceSequence, orderRef, invoiceNumber } = await assignInvoiceDetails(OrderModel);
 
+    const preAllocatedOrderId = new mongoose.Types.ObjectId();
+    let claimedCoupon = null;
+    if (rawCouponCode) {
+      try {
+        claimedCoupon = await claimCouponForOrder({
+          code: rawCouponCode,
+          userId: targetUserId,
+          customer: {
+            name: targetCustomer?.businessName || targetCustomer?.companyName || targetCustomer?.name || shippingAddress?.name || '',
+            email: targetCustomer?.email || '',
+            phone: targetCustomer?.phone || shippingAddress?.phone || '',
+            role: targetUserRole
+          },
+          orderId: preAllocatedOrderId,
+          orderRef,
+          locationId: orderCtx.targetLocation?.locationId || req.locationId || null,
+          locationName: orderCtx.targetLocation?.name || orderCtx.ctx?.location?.city || '',
+          productSubtotal: calculatedTotal,
+          deliveryCharge: pricing.deliveryCharge,
+          now: new Date()
+        });
+      } catch (claimErr) {
+        return res.status(claimErr.statusCode || 400).json({ message: claimErr.message || 'Failed to apply coupon.' });
+      }
+    }
+
+    const finalPayableAmount = claimedCoupon
+      ? claimedCoupon.finalPayableAmount
+      : pricing.totalAmount;
+
     const order = new OrderModel({
+      _id: preAllocatedOrderId,
       orderNumber,
       userId: targetUserId,
       type: targetUserRole === 'b2b' ? 'b2b' : 'b2c',
       items: enrichedItems,
-      totalAmount: pricing.totalAmount,
+      totalAmount: finalPayableAmount,
+      originalSubtotal: claimedCoupon ? claimedCoupon.originalProductSubtotal : round2(calculatedTotal),
+      couponDiscount: claimedCoupon ? claimedCoupon.discountAmount : 0,
+      finalProductSubtotal: claimedCoupon ? claimedCoupon.finalProductSubtotal : round2(calculatedTotal),
+      coupon: claimedCoupon ? claimedCoupon.couponSnapshot : null,
       deliveryCharge: pricing.deliveryCharge,
       totalAmountWithoutCommissions: calculatedTotalWithoutCommissionsRounded,
       totalCommissionAmount: totalCommissionCollectedRounded,
@@ -1117,7 +1186,15 @@ const handleCreateOrder = async (req, res, options = {}) => {
       order.salesDeliveryOtpHash = await bcrypt.hash(salesOtp, 10);
       order.salesDeliveryOtpEncrypted = encryptSalesDeliveryOtp(order, salesOtp);
     }
-    const createdOrder = await order.save();
+    let createdOrder;
+    try {
+      createdOrder = await order.save();
+    } catch (saveErr) {
+      if (claimedCoupon) {
+        await releaseCouponForOrder(preAllocatedOrderId, 'Order creation failed during save');
+      }
+      throw saveErr;
+    }
 
     // Decrease stock for each item now that the order is successfully created
     for (const item of enrichedItems) {
@@ -1543,6 +1620,9 @@ router.post('/:id/verify-pickup-otp', protect, async (req, res) => {
     }
 
     await order.save();
+    if (order.orderStatus === 'Returned' && (order.coupon?.couponId || order.coupon?.code)) {
+      await releaseCouponForOrder(order._id, 'Order fully returned to seller');
+    }
     await recordSellerHistoryEvent(req, order, {
       sellerIds: sp.sellerId ? [sp.sellerId] : undefined,
       activityType: 'pickups',
@@ -1971,6 +2051,9 @@ router.put('/:id/cancel', protect, async (req, res) => {
     }
 
     await order.save();
+    if (order.orderStatus === 'Returned' && (order.coupon?.couponId || order.coupon?.code)) {
+      await releaseCouponForOrder(order._id, 'Order fully returned to seller');
+    }
     await recordSellerHistoryEvent(req, order, {
       activityType: 'statusUpdates',
       activity: 'Order Cancelled',
@@ -1983,6 +2066,10 @@ router.put('/:id/cancel', protect, async (req, res) => {
     // Restore stock
     for (const item of order.items) {
       await adjustProductStock(ProductModel, item.productId, item.variantSize, item.quantity, order.userId?.role);
+    }
+
+    if (order.coupon?.couponId || order.coupon?.code) {
+      await releaseCouponForOrder(order._id, req.body.cancellationReason || 'Order cancelled');
     }
 
     res.json(order);
@@ -2306,6 +2393,12 @@ router.all('/:id/status', protect, async (req, res) => {
       await order.save();
     }
 
+    if ((isNowRejectedOrCancelled && !wasAlreadyRejectedOrCancelled) || order.orderStatus === 'Returned') {
+      if (order.coupon?.couponId || order.coupon?.code) {
+        await releaseCouponForOrder(order._id, `Order ${status}`);
+      }
+    }
+
     res.json(order);
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -2409,6 +2502,9 @@ router.put('/:id/payment', protect, async (req, res) => {
         occurredAt: order.paidAt,
         description: `${order.paymentMethod || 'Payment'} status changed from ${previousPaymentStatus || 'Unknown'} to ${order.paymentStatus}`
       });
+      if (['Failed', 'Refunded'].includes(order.paymentStatus) && (order.coupon?.couponId || order.coupon?.code)) {
+        await releaseCouponForOrder(order._id, `Payment ${order.paymentStatus}`);
+      }
     }
     res.json(order);
   } catch (error) {
@@ -3213,6 +3309,9 @@ router.post('/:id/items/:itemId/return', protect, async (req, res) => {
 
     const returnRequestedAt = new Date();
     await order.save();
+    if (order.orderStatus === 'Returned' && (order.coupon?.couponId || order.coupon?.code)) {
+      await releaseCouponForOrder(order._id, 'Order fully returned to seller');
+    }
     await recordSellerHistoryEvent(req, order, {
       sellerIds: item.seller?.sellerId ? [item.seller.sellerId] : undefined,
       activityType: 'returns',
@@ -3279,6 +3378,9 @@ router.post('/:id/return-request', protect, async (req, res) => {
     ensureReturnCustomerOtp(order);
 
     await order.save();
+    if (order.orderStatus === 'Returned' && (order.coupon?.couponId || order.coupon?.code)) {
+      await releaseCouponForOrder(order._id, 'Order fully returned to seller');
+    }
     await recordSellerHistoryEvent(req, order, {
       activityType: 'returns',
       activity: 'Return Requested',
@@ -3828,6 +3930,9 @@ router.put('/:id/return-delivery', protect, async (req, res) => {
     }
 
     await order.save();
+    if (order.orderStatus === 'Returned' && (order.coupon?.couponId || order.coupon?.code)) {
+      await releaseCouponForOrder(order._id, 'Order fully returned to seller');
+    }
     await recordSellerHistoryEvent(req, order, {
       sellerIds: resolvedSellerId ? [resolvedSellerId] : undefined,
       activityType: 'returns',
@@ -3854,6 +3959,9 @@ router.delete('/admin/:id', protect, async (req, res) => {
 
     // 1. Delete the order document itself
     await OrderModel.findByIdAndDelete(orderId);
+    if (order.coupon?.couponId || order.coupon?.code) {
+      await releaseCouponForOrder(order._id, 'Order deleted by admin');
+    }
 
     const activeDb = req.db || OrderModel.db || mongoose.connection;
     const orderObjId = mongoose.Types.ObjectId.isValid(orderId) ? new mongoose.Types.ObjectId(orderId) : order._id;

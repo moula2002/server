@@ -8,7 +8,8 @@ const commissionSchema = new mongoose.Schema({
   },
   unit: {
     type: String,
-    required: true
+    required: true,
+    trim: true
   },
   commissionBasis: {
     type: String, // e.g. 'KG', 'LTR', 'G', 'ML'
@@ -35,7 +36,8 @@ const commissionSchema = new mongoose.Schema({
   },
   pincode: {
     type: String,
-    default: 'All'
+    default: 'All',
+    trim: true
   },
   locationId: {
     type: mongoose.Schema.Types.ObjectId,
