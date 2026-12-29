@@ -12,8 +12,8 @@ const tenantMiddleware = async (req, res, next) => {
     try {
       const token = req.headers.authorization.split(' ')[1];
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
-      if (decoded.locationId) {
-        tenantId = decoded.locationId;
+      if (decoded.locationId || decoded.dbName) {
+        tenantId = decoded.locationId || decoded.dbName;
       }
     } catch (err) {
       // Ignore token errors here, they'll be caught by 'protect' middleware if needed
@@ -98,7 +98,10 @@ const tenantMiddleware = async (req, res, next) => {
     };
     req.isTenant = false;
   }
-  if (req.isGlobalAccess) {
+  const isPublicGlobalRoute = req.method === 'GET' && /^\/api\/(locations(\/active)?|tenancy\/locations)\/?$/i.test(req.path)
+    || /^\/api\/(sellers\/(resolve-locations|login)|auth\/(login|register|user-login|google-login|driver-login|cash-collector-login)|cashcollectors\/login)\/?$/i.test(req.path);
+
+  if (req.isGlobalAccess && !isPublicGlobalRoute) {
     return require('./auth').protect(req, res, () => {
       if (!req.globalAdmin) return res.status(403).json({ message: 'Global admin required' });
       next();

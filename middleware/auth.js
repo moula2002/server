@@ -92,12 +92,23 @@ const protect = async (req, res, next) => {
       if (decoded.role === 'seller') {
         const SellerModel = req.models?.Seller || Seller;
         account = SellerModel ? await SellerModel.findById(decoded.id).select('-password') : null;
+        if (!account && decoded.homeDbName) {
+          try {
+            const homeConn = await connectDBByLocation(decoded.homeDbName, decoded.homeDbName);
+            const HomeSeller = homeConn.models.Seller || homeConn.model('Seller', Seller.schema);
+            account = await HomeSeller.findById(decoded.id).select('-password');
+          } catch (e) {}
+        }
+        if (!account) {
+          account = await Seller.findById(decoded.id).select('-password');
+        }
         if (account) {
           if (account.tokenVersion !== undefined && decoded.tokenVersion !== account.tokenVersion) {
             return res.status(401).json({ message: 'Session expired, logged in from another device', code: 'SESSION_INVALIDATED' });
           }
           req.user = account;
           req.user.role = 'seller';
+          req.sellerDb = account.constructor?.db || req.db || mongoose.connection;
           return next();
         }
       } else if (decoded.role === 'driver') {
