@@ -1,5 +1,20 @@
 const mongoose = require('mongoose');
 
+const couponSnapshotSchema = new mongoose.Schema({
+  couponId: { type: mongoose.Schema.Types.ObjectId, default: null },
+  code: { type: String, default: null },
+  name: { type: String, default: null },
+  discountType: { type: String, enum: ['percentage', 'flat'], default: null },
+  discountValue: { type: Number, default: 0 },
+  minPurchaseAmount: { type: Number, default: 0 },
+  maxDiscountAmount: { type: Number, default: null },
+  discountAmount: { type: Number, default: 0 },
+  originalProductSubtotal: { type: Number, default: 0 },
+  finalProductSubtotal: { type: Number, default: 0 },
+  finalPayableAmount: { type: Number, default: 0 },
+  appliedAt: { type: Date, default: null }
+}, { _id: false });
+
 const orderSchema = new mongoose.Schema({
   userId: {
     type: mongoose.Schema.Types.ObjectId,
@@ -127,6 +142,29 @@ const orderSchema = new mongoose.Schema({
   totalGstAmount: {
     type: Number,
     default: 0
+  },
+  originalSubtotal: {
+    type: Number,
+    min: 0,
+    default: 0,
+    immutable: true
+  },
+  couponDiscount: {
+    type: Number,
+    min: 0,
+    default: 0,
+    immutable: true
+  },
+  finalProductSubtotal: {
+    type: Number,
+    min: 0,
+    default: 0,
+    immutable: true
+  },
+  coupon: {
+    type: couponSnapshotSchema,
+    default: null,
+    immutable: true
   },
   shippingAddress: {
     name: String,
