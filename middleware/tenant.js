@@ -14,9 +14,9 @@ const tenantMiddleware = async (req, res, next) => {
     try {
       const token = req.headers.authorization.split(' ')[1];
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
-      if (decoded.locationId) {
-        tenantId = decoded.locationId;
-        dbName = decoded.dbName;
+      if (decoded.locationId || decoded.dbName) {
+        tenantId = decoded.locationId || decoded.dbName;
+        dbName = decoded.dbName || null;
       }
     } catch (err) {
       // Ignore token errors here, they'll be caught by 'protect' middleware if needed
