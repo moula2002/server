@@ -1,20 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const mongoose = require('mongoose');
-
-// We connect to zudo-central for this route
-const CENTRAL_DB_NAME = 'zudo-central';
-let centralConn;
-
-const getCentralConn = async () => {
-  if (centralConn) return centralConn;
-  const URI = process.env.MONGODB_URI;
-  const lastSlashIndex = URI.lastIndexOf('/');
-  const lastQuestionIndex = URI.indexOf('?', lastSlashIndex);
-  const CENTRAL_URI = URI.substring(0, lastSlashIndex + 1) + CENTRAL_DB_NAME + (lastQuestionIndex !== -1 ? URI.substring(lastQuestionIndex) : '');
-  centralConn = await mongoose.createConnection(CENTRAL_URI).asPromise();
-  return centralConn;
-};
+const { getCentralConn } = require('../utils/db_manager');
 
 // @route   GET /api/tenancy/find/:pincode
 // @desc    Find database by pincode
@@ -36,7 +23,12 @@ router.get('/find/:pincode', async (req, res) => {
     }
 
     console.log(`Tenancy: Found mapping for ${pincode}: ${mapping.city} (${mapping.dbName})`);
-    res.json(mapping);
+    const { resolveLocationContext, getActivePincodesForLocation } = require('../utils/aggregator');
+    const ctx = await resolveLocationContext(mapping.dbName || mapping.city);
+    if (!ctx || !(await getActivePincodesForLocation(ctx.conn, ctx.location)).codeSet.has(pincode.trim())) {
+      return res.status(404).json({ message: 'Location not served yet' });
+    }
+    res.json({ locationId: ctx.locationId, dbName: ctx.dbName, city: ctx.location.city, pincode: pincode.trim() });
   } catch (error) {
     console.error('Tenancy Find Error:', error);
     res.status(500).json({ message: error.message });

@@ -1,33 +1,18 @@
 const mongoose = require('mongoose');
+const {
+  connectPrimary,
+  getDatabaseConnection,
+  getCentralConn,
+  getManagedConnections,
+  getConnectionStats
+} = require('./mongo_manager');
 
-const connections = {};
+const inFlightLocationPromises = new Map();
 
-const getCentralConn = async () => {
-  if (connections['zudo-central']) {
-    return connections['zudo-central'];
-  }
-  const fullUri = process.env.MONGODB_URI || 'mongodb://localhost:27017/zudodb';
-  const uriWithoutQuery = fullUri.split('?')[0];
-  const query = fullUri.includes('?') ? '?' + fullUri.split('?')[1] : '';
-  const lastSlashIndex = uriWithoutQuery.lastIndexOf('/');
-  const centralUri = uriWithoutQuery.substring(0, lastSlashIndex + 1) + 'zudo-central' + query;
-  connections['zudo-central'] = await mongoose.createConnection(centralUri).asPromise();
-  return connections['zudo-central'];
-};
-
-/**
- * Connect to a specific location-based database
- * @param {string} locationId - The unique ID or name of the location
- * @returns {Promise<mongoose.Connection>}
- */
-const connectDBByLocation = async (locationId, customName = null) => {
-  if (!locationId && !customName) {
-    return mongoose.connection; 
-  }
-
+const resolveAndConnectLocation = async (locationId, customName = null) => {
   // Normalize/Sanitize locationId
   let sanitizedLocation = (locationId || customName || '').trim().toLowerCase();
-  
+
   // Strip 'loc-' prefix if present (e.g. loc-6a1019f93bc692d82a2e4a7e -> 6a1019f93bc692d82a2e4a7e)
   let cleanLocationId = (locationId || '').trim();
   if (sanitizedLocation.startsWith('loc-')) {
@@ -61,7 +46,7 @@ const connectDBByLocation = async (locationId, customName = null) => {
       console.error('[Multi-Tenant] Error resolving Location ID to city name:', err);
     }
   }
-  
+
   while (sanitizedLocation.startsWith('zudo-zudo-')) {
     sanitizedLocation = sanitizedLocation.replace('zudo-zudo-', 'zudo-');
   }
@@ -94,28 +79,46 @@ const connectDBByLocation = async (locationId, customName = null) => {
     dbName = 'zudo-bengaluru';
   }
 
-  if (connections[dbName]) {
-    return connections[dbName];
+  const managed = getManagedConnections();
+  if (managed[dbName]) {
+    return managed[dbName];
   }
 
-  // Clean URI to append new DB name
-  const fullUri = process.env.MONGODB_URI;
-  const uriWithoutQuery = fullUri.split('?')[0];
-  const query = fullUri.includes('?') ? '?' + fullUri.split('?')[1] : '';
-  
-  // Replace the default database name (zudodb) with the tenant-specific name
-  const lastSlashIndex = uriWithoutQuery.lastIndexOf('/');
-  const finalUri = uriWithoutQuery.substring(0, lastSlashIndex + 1) + dbName + query;
-
-  console.log(`[Multi-Tenant] Provisioning/Connecting to database: ${dbName}`);
-
-  const connection = await mongoose.createConnection(finalUri).asPromise();
-
-  connections[dbName] = connection;
-
-  return connection;
+  console.log(`[Multi-Tenant] Switching to shared-pool database: ${dbName}`);
+  return getDatabaseConnection(dbName);
 };
 
-const getTenantConnections = () => connections;
+/**
+ * Connect to a specific location-based database on the shared cluster pool.
+ * Concurrent calls for the same location share one in-flight resolution promise.
+ * @param {string} locationId - The unique ID or name of the location
+ * @param {string|null} [customName] - Optional explicit database name
+ * @returns {Promise<mongoose.Connection>}
+ */
+const connectDBByLocation = async (locationId, customName = null) => {
+  if (!locationId && !customName) {
+    return connectPrimary();
+  }
 
-module.exports = { connectDBByLocation, getTenantConnections, getCentralConn };
+  const cacheKey = `${String(locationId || '').trim().toLowerCase()}|${String(customName || '').trim().toLowerCase()}`;
+  if (inFlightLocationPromises.has(cacheKey)) {
+    return inFlightLocationPromises.get(cacheKey);
+  }
+
+  const promise = resolveAndConnectLocation(locationId, customName);
+  inFlightLocationPromises.set(cacheKey, promise);
+  try {
+    return await promise;
+  } finally {
+    inFlightLocationPromises.delete(cacheKey);
+  }
+};
+
+const getTenantConnections = () => getManagedConnections();
+
+module.exports = {
+  connectDBByLocation,
+  getTenantConnections,
+  getCentralConn,
+  getConnectionStats
+};

@@ -1,16 +1,5 @@
 const mongoose = require('mongoose');
-const { connectDBByLocation } = require('./db_manager');
-
-let centralConn;
-const getCentralConn = async () => {
-  if (centralConn) return centralConn;
-  const URI = process.env.MONGODB_URI;
-  const lastSlashIndex = URI.lastIndexOf('/');
-  const lastQuestionIndex = URI.indexOf('?', lastSlashIndex);
-  const CENTRAL_URI = URI.substring(0, lastSlashIndex + 1) + 'zudo-central' + (lastQuestionIndex !== -1 ? URI.substring(lastQuestionIndex) : '');
-  centralConn = await mongoose.createConnection(CENTRAL_URI).asPromise();
-  return centralConn;
-};
+const { connectDBByLocation, getCentralConn } = require('./db_manager');
 
 const resolveLocationDbName = (loc) => {
   if (!loc) return null;
@@ -91,6 +80,7 @@ const runQueryOnConnection = async (connection, modelName, query, populate, sele
  * @returns {Promise<Array>}
  */
 const aggregateGET = async (modelName, req, query = {}, populate = [], select = '', sort = null) => {
+  if (!req?.globalAdmin) throw new Error('Global administrator required');
   try {
     const central = await getCentralConn();
     const CentralLocation = central.models.Location || central.model('Location', require('../models/Location').schema);
@@ -325,17 +315,17 @@ const resolveLocationContext = async (locationInput) => {
  * Falls back to Location.pincode CSV only if the tenant Pincode collection has no records.
  */
 const getActivePincodesForLocation = async (conn, locationDoc = null) => {
-  if (!conn) return { pincodes: [], codeSet: new Set() };
+  if (!conn || !locationDoc?._id) return { pincodes: [], codeSet: new Set() };
   const PincodeSchema = require('../models/Pincode').schema;
   const PincodeModel = conn.models.Pincode || conn.model('Pincode', PincodeSchema);
 
-  const activeDocs = await PincodeModel.find({ isActive: true }).lean();
+  const activeDocs = await PincodeModel.find({ isActive: true, locationId: locationDoc._id }).lean();
   const pincodes = [];
   const codeSet = new Set();
 
   for (const pc of activeDocs) {
     const code = String(pc.code || '').trim();
-    if (code && !codeSet.has(code)) {
+    if (/^\d{6}$/.test(code) && !codeSet.has(code)) {
       codeSet.add(code);
       pincodes.push({ ...pc, code });
     }
@@ -346,7 +336,7 @@ const getActivePincodesForLocation = async (conn, locationDoc = null) => {
     if (totalCount === 0 && locationDoc?.pincode) {
       const fallbackCodes = String(locationDoc.pincode).split(',').map(s => s.trim()).filter(Boolean);
       for (const code of fallbackCodes) {
-        if (!codeSet.has(code)) {
+        if (/^\d{6}$/.test(code) && !codeSet.has(code)) {
           codeSet.add(code);
           pincodes.push({ code, locationId: locationDoc._id, isActive: true });
         }

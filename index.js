@@ -62,8 +62,14 @@ app.use('/uploads', express.static(uploadDir, staticOptions)); // Maintain backw
 const socketPlugin = require('./utils/socketPlugin');
 mongoose.plugin(socketPlugin);
 
-// Connect to MongoDB
-mongoose.connect(process.env.MONGODB_URI)
+const {
+  connectPrimary,
+  getConnectionStats,
+  shutdown: shutdownMongo
+} = require('./utils/mongo_manager');
+
+// Connect to MongoDB via centralized connection manager
+connectPrimary()
   .then(async () => {
     console.log('Connected to MongoDB');
     try {
@@ -80,6 +86,16 @@ mongoose.connect(process.env.MONGODB_URI)
 // Routes
 app.use('/api/auth', require('./routes/auth'));
 app.use('/api/b2b-delivery-address', require('./routes/b2bDeliveryAddress'));
+const { deliveryScope } = require('./middleware/deliveryScope');
+app.use((req, res, next) => {
+  if (/^\/api\/(products|categories|subcategories)(\/|$)/i.test(req.path) ||
+      /^\/api\/commissions(?!\/public\/minimum-billing\/?$)/i.test(req.path) ||
+      /^\/api\/sellers\/[^/]+\/products\/?$/i.test(req.path) ||
+      (req.method === 'POST' && /^\/api\/orders(?:\/(?:validate-cart|delivery-quote))?\/?$/i.test(req.path))) {
+    return deliveryScope(req, res, next);
+  }
+  next();
+});
 app.use('/api/categories', require('./routes/categories'));
 app.use('/api/products', require('./routes/products'));
 app.use('/api/drivers', require('./routes/drivers'));
@@ -127,7 +143,8 @@ app.get('/health', (req, res) => {
     status: 'ok',
     uptime: process.uptime(),
     timestamp: new Date().toISOString(),
-    database: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected'
+    database: mongoose.connection.readyState === 1 ? 'connected' : 'disconnected',
+    mongodb: getConnectionStats()
   });
 });
 
@@ -145,7 +162,69 @@ app.use((err, req, res, next) => {
   });
 });
 
+let shutdownPromise = null;
+const gracefulShutdown = async (signal, { exitProcess = true } = {}) => {
+  if (shutdownPromise) {
+    return shutdownPromise;
+  }
 
-server.listen(PORT, () => {
-  console.log(`Server is running on port ${PORT}`);
+  console.log(`[Shutdown] Received ${signal}, starting graceful shutdown...`);
+  const forceExitTimer = setTimeout(() => {
+    console.error('[Shutdown] Forced exit after timeout');
+    if (exitProcess) process.exit(1);
+  }, 10000);
+  if (typeof forceExitTimer.unref === 'function') {
+    forceExitTimer.unref();
+  }
+
+  shutdownPromise = (async () => {
+    let exitCode = 0;
+    try {
+      if (io && typeof io.close === 'function') {
+        await new Promise((resolve) => {
+          io.close(() => resolve());
+        });
+        console.log('[Shutdown] Socket.IO server closed');
+      }
+
+      if (server && server.listening) {
+        if (typeof server.closeIdleConnections === 'function') {
+          server.closeIdleConnections();
+        }
+        await new Promise((resolve, reject) => {
+          server.close((err) => (err ? reject(err) : resolve()));
+        });
+        console.log('[Shutdown] HTTP server closed');
+      }
+
+      await shutdownMongo();
+      console.log('[Shutdown] Graceful shutdown complete');
+    } catch (err) {
+      exitCode = 1;
+      console.error('[Shutdown] Error during graceful shutdown:', err);
+    } finally {
+      clearTimeout(forceExitTimer);
+      if (exitProcess) {
+        process.exit(exitCode);
+      }
+    }
+  })();
+
+  return shutdownPromise;
+};
+
+process.once('SIGINT', () => {
+  gracefulShutdown('SIGINT');
 });
+
+process.once('SIGTERM', () => {
+  gracefulShutdown('SIGTERM');
+});
+
+if (process.env.ZUDO_SKIP_AUTO_LISTEN !== '1') {
+  server.listen(PORT, () => {
+    console.log(`Server is running on port ${PORT}`);
+  });
+}
+
+module.exports = { app, server, io, gracefulShutdown };

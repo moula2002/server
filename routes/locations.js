@@ -4,6 +4,7 @@ const Location = require('../models/Location');
 const Pincode = require('../models/Pincode');
 const { protect, superAdmin } = require('../middleware/auth');
 const { syncToCentral, removeFromCentral } = require('../utils/tenancy');
+const { getCentralConn, connectDBByLocation } = require('../utils/db_manager');
 const mongoose = require('mongoose');
 
 // @route   GET /api/locations/active
@@ -24,78 +25,20 @@ router.get('/active', async (req, res) => {
 // @desc    Get pincodes for a specific location (from tenant DB)
 router.get('/:id/pincodes', protect, async (req, res) => {
   try {
-    const rawId = String(req.params.id || '').trim();
-    if (!rawId || rawId === 'global' || rawId === 'null' || rawId === 'undefined') {
-      return res.json([]);
+    const { resolveLocationContext, getActivePincodesForLocation } = require('../utils/aggregator');
+    const ctx = await resolveLocationContext(req.params.id);
+    if (!ctx) return res.status(404).json({ message: 'Inactive or unknown location' });
+    if (!req.admin || (!req.globalAdmin && req.locationId !== ctx.locationId)) {
+      return res.status(403).json({ message: 'Unauthorized location' });
     }
-
-    let location = null;
-    if (mongoose.Types.ObjectId.isValid(rawId)) {
-      try {
-        const centralConn = await getCentralConn();
-        const CentralLocation = centralConn.models['Location'] || centralConn.model('Location', Location.schema);
-        location = await CentralLocation.findById(rawId);
-      } catch (e) { /* fallback to default DB */ }
-      if (!location) {
-        location = await Location.findById(rawId).catch(() => null);
-      }
-    }
-
-    let dbName = null;
-    if (location) {
-      const cityClean = (location.city || '').trim().toLowerCase().replace(/\s+/g, '-');
-      dbName = location.dbName || (location.name && location.name.toLowerCase().startsWith('zudo-') ? location.name.toLowerCase() : `zudo-${cityClean}`);
-      if (dbName === 'zudo-bangalore') dbName = 'zudo-bengaluru';
-    } else if (rawId.toLowerCase().startsWith('zudo-')) {
-      dbName = rawId.toLowerCase();
-    } else {
-      return res.status(404).json({ message: 'Location not found' });
-    }
-
-    const { connectDBByLocation } = require('../utils/db_manager');
-    const tenantConn = await connectDBByLocation(rawId, dbName);
-    
-    const PincodeModel = tenantConn.models.Pincode || tenantConn.model('Pincode', Pincode.schema);
-    const pincodes = await PincodeModel.find({ isActive: true }).lean();
-    
-    // Ensure unique pincodes by code
-    const uniquePincodes = [];
-    const seen = new Set();
-    for (const pc of pincodes) {
-      if (pc.code && !seen.has(pc.code)) {
-        seen.add(pc.code);
-        uniquePincodes.push(pc);
-      }
-    }
-
-    // Fallback to comma-separated pincode string on the Location document if Pincode collection is empty
-    if (uniquePincodes.length === 0 && location && location.pincode) {
-      const fallbackCodes = String(location.pincode).split(',').map(s => s.trim()).filter(Boolean);
-      for (const code of fallbackCodes) {
-        if (!seen.has(code)) {
-          seen.add(code);
-          uniquePincodes.push({ code, locationId: location._id, isActive: true });
-        }
-      }
-    }
-    
-    res.json(uniquePincodes);
+    const { pincodes } = await getActivePincodesForLocation(ctx.conn, ctx.location);
+    res.json(pincodes);
   } catch (error) {
     res.status(500).json({ message: error.message });
   }
 });
 
-let centralConn;
-const getCentralConn = async () => {
-  if (centralConn) return centralConn;
-  const mongoose = require('mongoose');
-  const URI = process.env.MONGODB_URI;
-  const lastSlashIndex = URI.lastIndexOf('/');
-  const lastQuestionIndex = URI.indexOf('?', lastSlashIndex);
-  const CENTRAL_URI = URI.substring(0, lastSlashIndex + 1) + 'zudo-central' + (lastQuestionIndex !== -1 ? URI.substring(lastQuestionIndex) : '');
-  centralConn = await mongoose.createConnection(CENTRAL_URI).asPromise();
-  return centralConn;
-};
+// Central connection is provided by ../utils/db_manager (shared MongoDB pool)
 
 // @route   GET /api/locations
 // @desc    Get all locations from zudo-central
@@ -169,9 +112,9 @@ router.post('/', protect, superAdmin, async (req, res) => {
     );
 
     // 3. Create/Switch to the new DB and save location there too
-    const newConn = mongoose.connection.useDb(dbName, { useCache: true });
-    const NewLocation = newConn.model('Location', Location.schema);
-    const NewPincode = newConn.model('Pincode', Pincode.schema);
+    const newConn = await connectDBByLocation(centralLoc._id.toString(), dbName);
+    const NewLocation = newConn.models.Location || newConn.model('Location', Location.schema);
+    const NewPincode = newConn.models.Pincode || newConn.model('Pincode', Pincode.schema);
 
     // Upsert location in new DB
     const locInNewDb = await NewLocation.findOneAndUpdate(
@@ -249,28 +192,30 @@ router.put('/:id', protect, superAdmin, async (req, res) => {
     await Location.findByIdAndUpdate(req.params.id, data, { returnDocument: 'after' });
 
     // Sync changes to specific DB
+
     const cityClean = location.city.toLowerCase().replace(/\s+/g, '-');
     const dbName = `zudo-${cityClean}`;
 
-    const newConn = mongoose.connection.useDb(dbName, { useCache: true });
-    const NewLocation = newConn.model('Location', Location.schema);
-    const NewPincode = newConn.model('Pincode', Pincode.schema);
+    const newConn = await connectDBByLocation(req.params.id, dbName);
+    const NewLocation = newConn.models.Location || newConn.model('Location', Location.schema);
+    const NewPincode = newConn.models.Pincode || newConn.model('Pincode', Pincode.schema);
 
-    const locInNewDb = await NewLocation.findOneAndUpdate(
-      { city: location.city },
+
+    await NewLocation.findOneAndUpdate(
+      { _id: location._id },
       data,
       { upsert: true, returnDocument: 'after' }
     );
 
-    if (data.pincode) {
-      const pcList = data.pincode.split(',').map(p => p.trim());
+    if (data.pincode !== undefined) {
+      const pcList = String(data.pincode || '').split(',').map(p => p.trim()).filter(Boolean);
       const pincodeDocs = pcList.map(pc => ({
         code: pc,
-        locationId: locInNewDb._id,
+        locationId: location._id,
         isActive: true
       }));
 
-      await NewPincode.deleteMany({ locationId: locInNewDb._id });
+      await NewPincode.deleteMany({ locationId: location._id });
       await NewPincode.insertMany(pincodeDocs);
 
       await syncToCentral(location.city, dbName, data.pincode);

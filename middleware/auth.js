@@ -32,13 +32,9 @@ const findCustomerAccount = async (decoded, req) => {
       if (doc) {
         return { account: doc, sourceConn: explicitModel?.db || conn || mongoose.connection };
       }
-    } catch (e) {}
+    } catch (e) { }
     return null;
   };
-
-  // 1. Check active request DB first
-  const activeFound = await tryFindInConn(req.db || mongoose.connection, req.models?.User || User);
-  if (activeFound) return activeFound;
 
   // 2. Check customer's home DB / location from JWT (supports cross-location switching)
   const homeLoc = decoded.homeDbName || decoded.homeLocationId || decoded.dbName || decoded.locationId;
@@ -47,8 +43,12 @@ const findCustomerAccount = async (decoded, req) => {
       const homeConn = await connectDBByLocation(decoded.homeLocationId || decoded.locationId || homeLoc, decoded.homeDbName || decoded.dbName || null);
       const homeFound = await tryFindInConn(homeConn);
       if (homeFound) return homeFound;
-    } catch (e) {}
+    } catch (e) { }
   }
+
+  if (decoded.homeDbName) return null;
+  const activeFound = await tryFindInConn(req.db || mongoose.connection, req.models?.User || User);
+  if (activeFound) return activeFound;
 
   // 3. Check default mongoose connection if not already checked
   const defFound = await tryFindInConn(mongoose.connection, User);
@@ -67,22 +67,23 @@ const findCustomerAccount = async (decoded, req) => {
         const tenantConn = await connectDBByLocation(loc._id.toString(), tenantDbName);
         const found = await tryFindInConn(tenantConn);
         if (found) return found;
-      } catch (e) {}
+      } catch (e) { }
     }
-  } catch (e) {}
+  } catch (e) { }
 
   return null;
 };
 
 const protect = async (req, res, next) => {
+  if (req.user) return next();
   req.portal = req.headers['x-portal'] || 'Super Admin';
   let token;
-  
+
   if (req.headers.authorization && req.headers.authorization.startsWith('Bearer')) {
     try {
       token = req.headers.authorization.split(' ')[1];
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
-      
+
       let locationId = req.isGlobalAccess ? null : (req.locationId || decoded.locationId);
       const dbName = req.isGlobalAccess ? null : (req.dbName || decoded.dbName);
       let account;
@@ -151,7 +152,7 @@ const protect = async (req, res, next) => {
           }
         } catch (e) { /* ignore central lookup error */ }
       }
-      
+
       // 2. If not in Global, and it's a tenant session, try finding in Tenant DB
       if (!account && locationId) {
         const tenantConn = await connectDBByLocation(locationId, dbName);
@@ -163,13 +164,19 @@ const protect = async (req, res, next) => {
         }
       }
 
+      if (account) {
+        req.globalAdmin = ['super_admin', 'superadmin'].includes(account.role) && !account.locationId;
+        if (!req.globalAdmin && (!account.locationId || String(account.locationId) !== String(locationId))) {
+          return res.status(403).json({ message: 'Select your assigned branch' });
+        }
+      }
       // 3. If account found, and we have a locationId, set up tenant models
       if (account && locationId) {
         const tenantConn = await connectDBByLocation(locationId, dbName);
         const TenantAdmin = tenantConn.models.Admin || tenantConn.model('Admin', Admin.schema);
         const TenantSales = tenantConn.models.Sales || tenantConn.model('Sales', Admin.schema, 'sales');
         const CorrectAdminModel = account.role === 'sales' ? TenantSales : TenantAdmin;
-        
+
         const tenantModels = {
           Admin: CorrectAdminModel,
           Category: tenantConn.models.Category || tenantConn.model('Category', Category.schema),
@@ -211,7 +218,7 @@ const protect = async (req, res, next) => {
           return res.status(401).json({ message: 'Session expired, logged in from another device' });
         }
         req.admin = account;
-        req.user = account; 
+        req.user = account;
         req.dbName = req.isGlobalAccess ? null : (req.dbName || decoded.dbName);
         req.locationId = req.isGlobalAccess ? null : (req.locationId || decoded.locationId);
         return next();
