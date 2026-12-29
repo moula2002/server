@@ -29,11 +29,34 @@ const requireCouponAdmin = (req, res, next) => {
 
 const parseCouponDate = (input, isEndOfDay = false) => {
   if (!input) return null;
-  const raw = String(input).trim();
-  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
-    const d = new Date(`${raw}T${isEndOfDay ? '23:59:59.999' : '00:00:00.000'}`);
+  if (input instanceof Date) {
+    return isNaN(input.getTime()) ? null : input;
+  }
+  if (typeof input === 'number') {
+    const d = new Date(input);
     return isNaN(d.getTime()) ? null : d;
   }
+
+  const raw = String(input).trim();
+  if (!raw) return null;
+
+  // Date-only (YYYY-MM-DD): interpret as IST start or end of day (+05:30)
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+    const d = new Date(`${raw}T${isEndOfDay ? '23:59:59.999' : '00:00:00.000'}+05:30`);
+    return isNaN(d.getTime()) ? null : d;
+  }
+
+  // Naive datetime without timezone (e.g. datetime-local "YYYY-MM-DDTHH:mm" or "YYYY-MM-DD HH:mm:ss"):
+  // interpret in IST (+05:30) instead of server-local / UTC
+  const naiveMatch = raw.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::(\d{2})(\.\d{1,3})?)?$/);
+  if (naiveMatch) {
+    const [, datePart, hmPart, secPart, msPart] = naiveMatch;
+    const seconds = secPart !== undefined ? secPart : (isEndOfDay ? '59' : '00');
+    const ms = msPart !== undefined ? msPart : (secPart === undefined && isEndOfDay ? '.999' : '.000');
+    const d = new Date(`${datePart}T${hmPart}:${seconds}${ms}+05:30`);
+    return isNaN(d.getTime()) ? null : d;
+  }
+
   const d = new Date(raw);
   return isNaN(d.getTime()) ? null : d;
 };
