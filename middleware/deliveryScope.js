@@ -6,8 +6,10 @@ const { protect } = require('./auth');
 async function addressScope(address) {
   const pin = String(address?.pincode || '').trim();
   if (!address?.city || !/^\d{6}$/.test(pin)) return null;
-  const ctx = await resolveLocationContext(address.city);
+  const ctx = await resolveLocationContext(address.locationId || address.city);
   if (!ctx || normalizeCityName(ctx.location.city) !== normalizeCityName(address.city)) return null;
+  if (address.locationId && ctx.location.state &&
+      ctx.location.state.trim().toLowerCase() !== String(address.state || '').trim().toLowerCase()) return null;
   const { codeSet } = await getActivePincodesForLocation(ctx.conn, ctx.location);
   return codeSet.has(pin) ? { locationId: ctx.locationId, dbName: ctx.dbName, pincode: pin } : null;
 }

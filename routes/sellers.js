@@ -97,8 +97,41 @@ router.get('/', protect, async (req, res) => {
     } else {
       const { Seller: SellerModel } = getModels(req);
       const { isSellerAssignedToLocation } = require('../utils/sellerLocation');
-      const sellers = (await SellerModel.find().select('-password')).filter(seller =>
-        isSellerAssignedToLocation(seller, req.branch, { sellerSourceDbName: req.dbName }));
+      const locInfo = req.branch?.location ? {
+        _id: req.branch.location._id,
+        city: req.branch.location.city,
+        name: req.branch.location.name || req.dbName,
+        state: req.branch.location.state
+      } : null;
+      const sellers = (await SellerModel.find().select('-password').lean())
+        .filter(seller => isSellerAssignedToLocation(seller, req.branch, { sellerSourceDbName: req.dbName }))
+        .map(seller => {
+          const assigned = Array.isArray(seller.assignedLocations) && seller.assignedLocations.length > 0
+            ? seller.assignedLocations
+            : null;
+          const branchNames = assigned
+            ? [...new Set(assigned.map(l => l?.locationName || l?.city).filter(Boolean))]
+            : (locInfo?.city ? [locInfo.city] : []);
+          const enrichedLocations = assigned
+            ? assigned.map(l => ({
+                _id: l?.locationId || l?._id || null,
+                city: l?.locationName || l?.city || '',
+                name: l?.dbName || l?.name || '',
+                dbName: l?.dbName || l?.name || ''
+              }))
+            : (locInfo ? [locInfo] : []);
+          return {
+            ...seller,
+            locationId: seller.locationId || req.branch?.locationId || null,
+            locationName: seller.locationName || req.branch?.location?.city || null,
+            dbName: seller.dbName || req.dbName || null,
+            ...(locInfo ? {
+              location: seller.location || locInfo,
+              locations: enrichedLocations,
+              branchNames
+            } : {})
+          };
+        });
       return res.json(sellers);
     }
   } catch (error) {
@@ -1216,7 +1249,22 @@ router.put('/:id', protect, async (req, res) => {
     }
 
     // Sync target locations when assigned locations were edited (upsert new branches, remove deselected ones)
+    const activeBranchDbNames = new Set();
     if (hasLocationAssignmentUpdate) {
+      const { connectDBByLocation, getCentralConn } = require('../utils/db_manager');
+      const { resolveLocationDbName } = require('../utils/aggregator');
+      try {
+        const centralConn = await getCentralConn();
+        const CentralLocation = centralConn.models.Location || centralConn.model('Location', require('../models/Location').schema);
+        const allLocs = await CentralLocation.find().lean();
+        allLocs.forEach(l => {
+          const resolvedName = resolveLocationDbName(l);
+          if (resolvedName) activeBranchDbNames.add(resolvedName);
+        });
+      } catch (locErr) {
+        console.error('Error loading active branch DB names:', locErr.message);
+      }
+
       const savedPlain = seller.toObject ? seller.toObject() : { ...seller };
       const keptDbNames = new Set();
       let primaryAssignedConn = null;
@@ -1224,7 +1272,10 @@ router.put('/:id', protect, async (req, res) => {
       for (const loc of updatedTargetLocations) {
         try {
           const tenantConn = await connectDBByLocation(loc.locationId, loc.dbName);
-          if (tenantConn?.name) keptDbNames.add(tenantConn.name);
+          if (tenantConn?.name) {
+            keptDbNames.add(tenantConn.name);
+            activeBranchDbNames.add(tenantConn.name);
+          }
           if (!primaryAssignedConn) primaryAssignedConn = tenantConn;
 
           const existingInBranch = await tenantConn.collection('sellers').findOne({
@@ -1262,9 +1313,10 @@ router.put('/:id', protect, async (req, res) => {
         targetConn = primaryAssignedConn;
       }
 
-      // Remove stale seller copies from unselected branch DBs (preserving default and central DBs)
+      // Remove stale seller copies from unselected branch DBs (including default DB when it is a branch DB)
       for (const conn of allConns) {
-        if (!conn || conn.name === mongoose.connection.name || conn.name === 'zudo-central' || keptDbNames.has(conn.name)) continue;
+        if (!conn || conn.name === 'zudo-central' || keptDbNames.has(conn.name)) continue;
+        if (conn.name === mongoose.connection.name && !activeBranchDbNames.has(conn.name)) continue;
         try {
           await conn.collection('sellers').deleteMany({
             $or: [{ _id: sellerIdStr }, ...(sellerObjId ? [{ _id: sellerObjId }] : [])]
@@ -1281,8 +1333,8 @@ router.put('/:id', protect, async (req, res) => {
         const fields = confirmedPickupLocation && conn.name !== targetConn?.name
           ? { ...sellerUpdateFields, pickupLocation: confirmedPickupLocation }
           : sellerUpdateFields;
-        if (hasLocationAssignmentUpdate && conn.name !== mongoose.connection.name) {
-          // Branch DBs were already synced/pruned above; only sync pickupLocation or product visibility below
+        if (hasLocationAssignmentUpdate && (activeBranchDbNames.has(conn.name) || conn.name !== mongoose.connection.name)) {
+          // Branch DBs were already synced/pruned above with their own locationId/dbName; only sync product visibility below
         } else if (Object.keys(fields).length > 0) {
           await conn.collection('sellers').updateMany(
             { $or: [{ _id: sellerIdStr }, ...(sellerObjId ? [{ _id: sellerObjId }] : [])] },

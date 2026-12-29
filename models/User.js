@@ -2,6 +2,7 @@ const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
 
 const deliveryAddressSchema = new mongoose.Schema({
+  locationId: { type: mongoose.Schema.Types.ObjectId, ref: 'Location' },
   address: { type: String, required: true },
   city: { type: String, required: true },
   state: { type: String, required: true },

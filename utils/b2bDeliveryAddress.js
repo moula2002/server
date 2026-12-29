@@ -6,6 +6,12 @@ function parseAddress(input) {
   if (!address.address || !address.city || !address.state || !/^\d{6}$/.test(address.pincode)) return null;
   if (address.address.length > 500 || address.city.length > 100 || address.state.length > 100) return null;
 
+  if (input.locationId != null) {
+    const locationId = String(input.locationId);
+    if (!/^[a-f0-9]{24}$/i.test(locationId)) return null;
+    address.locationId = locationId;
+  }
+
   const { lat, lng } = input;
   if (Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180) {
     Object.assign(address, { lat, lng });

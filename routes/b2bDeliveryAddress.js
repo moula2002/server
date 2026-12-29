@@ -87,6 +87,12 @@ router.post('/requests', protect, requireCustomer, async (req, res) => {
     return res.status(400).json({ message: 'This is already your approved address' });
   }
 
+  const scope = await addressScope(proposedAddress);
+  if (!scope) {
+    return res.status(400).json({ message: 'Select an active city and enter a delivery pincode it serves' });
+  }
+  proposedAddress.locationId = scope.locationId;
+
   const user = await UserModel.findOneAndUpdate(
     {
       _id: req.user._id,
