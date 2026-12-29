@@ -762,7 +762,7 @@ router.patch('/:id/status', requireCouponAdmin, async (req, res) => {
 });
 
 // @route   DELETE /api/coupons/:id
-// @desc    Delete a coupon when it has no usage history (Admin)
+// @desc    Delete a coupon and its usage tracking records (existing order coupon snapshots remain preserved)
 // @access  Private (Admin / Super Admin)
 router.delete('/:id', requireCouponAdmin, async (req, res) => {
   try {
@@ -778,13 +778,7 @@ router.delete('/:id', requireCouponAdmin, async (req, res) => {
       return res.status(404).json({ message: 'Coupon not found.' });
     }
 
-    const hasUsageRecords = await CouponUsageModel.exists({ couponId: coupon._id });
-    if (Number(coupon.usedCount || 0) > 0 || hasUsageRecords) {
-      return res.status(400).json({
-        message: 'Cannot delete a coupon with existing usage history. Deactivate it instead.'
-      });
-    }
-
+    await CouponUsageModel.deleteMany({ couponId: coupon._id });
     await CouponModel.findByIdAndDelete(req.params.id);
     res.json({ message: `Coupon "${coupon.code}" deleted successfully.`, id: coupon._id });
   } catch (error) {
