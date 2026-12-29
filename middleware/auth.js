@@ -36,10 +36,6 @@ const findCustomerAccount = async (decoded, req) => {
     return null;
   };
 
-  // 1. Check active request DB first
-  const activeFound = await tryFindInConn(req.db || mongoose.connection, req.models?.User || User);
-  if (activeFound) return activeFound;
-
   // 2. Check customer's home DB / location from JWT (supports cross-location switching)
   const homeLoc = decoded.homeDbName || decoded.homeLocationId || decoded.dbName || decoded.locationId;
   if (homeLoc && !['global', 'all', 'null', 'undefined'].includes(String(homeLoc).toLowerCase())) {
@@ -49,6 +45,10 @@ const findCustomerAccount = async (decoded, req) => {
       if (homeFound) return homeFound;
     } catch (e) { }
   }
+
+  if (decoded.homeDbName) return null;
+  const activeFound = await tryFindInConn(req.db || mongoose.connection, req.models?.User || User);
+  if (activeFound) return activeFound;
 
   // 3. Check default mongoose connection if not already checked
   const defFound = await tryFindInConn(mongoose.connection, User);
@@ -75,6 +75,7 @@ const findCustomerAccount = async (decoded, req) => {
 };
 
 const protect = async (req, res, next) => {
+  if (req.user) return next();
   req.portal = req.headers['x-portal'] || 'Super Admin';
   let token;
 
@@ -174,6 +175,12 @@ const protect = async (req, res, next) => {
         }
       }
 
+      if (account) {
+        req.globalAdmin = ['super_admin', 'superadmin'].includes(account.role) && !account.locationId;
+        if (!req.globalAdmin && (!account.locationId || String(account.locationId) !== String(locationId))) {
+          return res.status(403).json({ message: 'Select your assigned branch' });
+        }
+      }
       // 3. If account found, and we have a locationId, set up tenant models
       if (account && locationId) {
         const tenantConn = await connectDBByLocation(locationId, dbName);

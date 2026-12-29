@@ -23,7 +23,12 @@ router.get('/find/:pincode', async (req, res) => {
     }
 
     console.log(`Tenancy: Found mapping for ${pincode}: ${mapping.city} (${mapping.dbName})`);
-    res.json(mapping);
+    const { resolveLocationContext, getActivePincodesForLocation } = require('../utils/aggregator');
+    const ctx = await resolveLocationContext(mapping.dbName || mapping.city);
+    if (!ctx || !(await getActivePincodesForLocation(ctx.conn, ctx.location)).codeSet.has(pincode.trim())) {
+      return res.status(404).json({ message: 'Location not served yet' });
+    }
+    res.json({ locationId: ctx.locationId, dbName: ctx.dbName, city: ctx.location.city, pincode: pincode.trim() });
   } catch (error) {
     console.error('Tenancy Find Error:', error);
     res.status(500).json({ message: error.message });

@@ -8,6 +8,7 @@ const { getModel } = require('../utils/model_loader');
 // @desc    Get all users for the current tenant
 router.get('/', protect, multiTenant, async (req, res) => {
   try {
+    if (!req.admin) return res.status(403).json({ message: 'Admin required' });
     const filter = {};
     if (req.portal === 'B2B') filter.role = 'b2b';
     if (req.portal === 'B2C') filter.role = 'b2c';

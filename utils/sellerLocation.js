@@ -72,51 +72,37 @@ function matchesLocationEntry(entry, targetLocation) {
     entry.dbName || (entryNameLower.startsWith('zudo-') ? entryNameLower : '')
   );
 
-  if (entryId && target.locationId && entryId === target.locationId) return true;
+  if (entryId && target.locationId) return entryId === target.locationId;
+  if (entryDb && target.dbName) return entryDb === target.dbName;
   if (entryDb && target.dbName && entryDb === target.dbName) return true;
   if (entryCity && target.city && entryCity === target.city) return true;
   return false;
 }
 
-/**
- * Determines whether a seller document belongs to the target location.
- * - Uses assignedLocations when populated.
- * - Falls back to primary seller locationId/dbName/locationName when present.
- * - For legacy sellers with no explicit location metadata, permits only when loaded from the target tenant DB itself.
- */
+// Each branch has its own seller record. Explicit registration takes
+// precedence over secondary assignments and legacy tenant-only records.
 function isSellerAssignedToLocation(sellerDoc, targetLocation, options = {}) {
   if (!sellerDoc || !targetLocation) return false;
   const target = buildTargetLocation(targetLocation);
-  if (!target.locationId && !target.dbName && !target.city) return false;
-
-  if (Array.isArray(sellerDoc.assignedLocations) && sellerDoc.assignedLocations.length > 0) {
-    return sellerDoc.assignedLocations.some((entry) => matchesLocationEntry(entry, target));
+  if (!target.locationId && !target.dbName) return false;
+  const { locationId, dbName, locationName, assignedLocations } = sellerDoc;
+  if (locationId || dbName || locationName) {
+    return matchesLocationEntry({ locationId, dbName, locationName }, target);
   }
-
-  const hasPrimaryLoc = Boolean(
-    extractIdStr(sellerDoc.locationId) ||
-    sellerDoc.dbName ||
-    sellerDoc.locationName
-  );
-  if (hasPrimaryLoc) {
-    return matchesLocationEntry(
-      {
-        locationId: sellerDoc.locationId,
-        dbName: sellerDoc.dbName,
-        locationName: sellerDoc.locationName
-      },
-      target
-    );
+  if (assignedLocations?.length) {
+    return assignedLocations.some(entry => matchesLocationEntry(entry, target));
   }
+  return !!target.dbName && normalizeDbName(options.sellerSourceDbName) === target.dbName;
+}
 
-  if (options.sellerSourceDbName && target.dbName) {
-    return normalizeDbName(options.sellerSourceDbName) === target.dbName;
-  }
-
-  return false;
+function supportsSegment(product, role) {
+  if (!product) return false;
+  const other = role === 'b2b' ? 'b2c' : 'b2b';
+  return !!product[role]?.length || !product[other]?.length;
 }
 
 module.exports = {
+  supportsSegment,
   normalizeDbName,
   normalizeCityName,
   extractIdStr,

@@ -86,6 +86,16 @@ connectPrimary()
 // Routes
 app.use('/api/auth', require('./routes/auth'));
 app.use('/api/b2b-delivery-address', require('./routes/b2bDeliveryAddress'));
+const { deliveryScope } = require('./middleware/deliveryScope');
+app.use((req, res, next) => {
+  if (/^\/api\/(products|categories|subcategories)(\/|$)/i.test(req.path) ||
+      /^\/api\/commissions(?!\/public\/minimum-billing\/?$)/i.test(req.path) ||
+      /^\/api\/sellers\/[^/]+\/products\/?$/i.test(req.path) ||
+      (req.method === 'POST' && /^\/api\/orders(?:\/(?:validate-cart|delivery-quote))?\/?$/i.test(req.path))) {
+    return deliveryScope(req, res, next);
+  }
+  next();
+});
 app.use('/api/categories', require('./routes/categories'));
 app.use('/api/products', require('./routes/products'));
 app.use('/api/drivers', require('./routes/drivers'));
