@@ -16,8 +16,8 @@ const districtDeliveryInfoSchema = new mongoose.Schema(
         deliveryDay: {
             type: String,
             required: [true, 'Delivery day is required'],
-            enum: DELIVERY_DAYS,
             trim: true,
+            maxlength: 120,
         },
         locationId: {
             type: mongoose.Schema.Types.ObjectId,
