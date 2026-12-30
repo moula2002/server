@@ -40,6 +40,12 @@ const {
   claimCouponForOrder,
   releaseCouponForOrder
 } = require('../utils/couponService');
+const {
+  isBangaloreLocation,
+  calculateBangaloreDeliverySchedule,
+  isSlotSameDayPromise,
+  enrichBangaloreOrderDeliveryFields
+} = require('../utils/deliverySchedule');
 
 // Helper to get models from req with fallback to global imports
 
@@ -350,6 +356,25 @@ const generateOTP = (length = 6) => {
   return Math.floor(Math.pow(10, length - 1) + Math.random() * (Math.pow(10, length) - Math.pow(10, length - 1) - 1)).toString();
 };
 
+// @route   GET /api/orders/delivery-schedule
+// @desc    Get server IST delivery cutoff schedule (Bangalore 10:00 AM IST rule)
+// @access  Public
+router.get('/delivery-schedule', (req, res) => {
+  res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  const locationHint =
+    req.branch ||
+    req.headers['x-location'] ||
+    req.headers['x-tenant-id'] ||
+    req.query.location ||
+    req.dbName ||
+    null;
+
+  if (!isBangaloreLocation(locationHint)) {
+    return res.json({ isBangalore: false, cutoffRuleActive: false });
+  }
+  return res.json(calculateBangaloreDeliverySchedule(new Date(), new Date()));
+});
+
 // @route   GET /api/orders/slots
 // @desc    Get active delivery slots
 // @access  Private
@@ -361,11 +386,11 @@ router.get('/slots', protect, async (req, res) => {
     let slots = await DeliverySlotModel.find({ isActive: true });
 
     let locationId = req.locationId || req.user.locationId;
-    let isBangalore = true;
+    let isBangalore = isBangaloreLocation(req.branch || req.dbName);
     if (locationId) {
-      const loc = await LocationModel.findById(locationId);
-      if (loc && !loc.name.toLowerCase().includes('bangalore') && !loc.name.toLowerCase().includes('bengaluru')) {
-        isBangalore = false;
+      const loc = await LocationModel.findById(locationId).catch(() => null);
+      if (loc) {
+        isBangalore = isBangaloreLocation(loc);
       }
     }
 
@@ -385,6 +410,18 @@ router.get('/slots', protect, async (req, res) => {
             slotObj.startTime = `${deliveryDay}, ${slotObj.startTime}`;
           }
         }
+        return slotObj;
+      });
+    } else {
+      const blrSchedule = calculateBangaloreDeliverySchedule(new Date(), new Date());
+      slots = slots.map(slot => {
+        const slotObj = slot.toObject();
+        if (slotObj.isSameDay || slotObj.globalIsSameDay) {
+          slotObj.SameDayCutoff = '10:00 AM';
+          slotObj.orderedBeforeTime = slotObj.orderedBeforeTime || '10:00 AM';
+          slotObj.isClosedByCutoff = !blrSchedule.isBeforeCutoff;
+        }
+        slotObj.bangaloreSchedule = blrSchedule;
         return slotObj;
       });
     }
@@ -672,19 +709,25 @@ router.post('/validate-cart', async (req, res) => {
       });
     }
 
+    const deliverySchedule = isBangaloreLocation(orderCtx.targetLocation || req.branch || req.dbName)
+      ? calculateBangaloreDeliverySchedule(new Date(), new Date())
+      : null;
+
     if (errors.length > 0) {
       return res.status(400).json({
         valid: false,
         message: errors[0].message,
         errors,
-        validatedItems
+        validatedItems,
+        ...(deliverySchedule ? { deliverySchedule } : {})
       });
     }
 
     return res.status(200).json({
       valid: true,
       message: 'All cart items are within allowed limits and stock',
-      validatedItems
+      validatedItems,
+      ...(deliverySchedule ? { deliverySchedule } : {})
     });
   } catch (error) {
     res.status(500).json({ message: error.message, valid: false });
@@ -1088,13 +1131,13 @@ const handleCreateOrder = async (req, res, options = {}) => {
       const [startTime, endTime] = deliverySlot.split(' - ');
       finalDeliverySlot = { startTime, endTime };
     }
-    let locationIdForCheck = req.locationId || req.user.locationId;
-    let isBangalore = true;
-    if (locationIdForCheck && finalDeliverySlot) {
+    let locationIdForCheck = orderCtx.targetLocation?.locationId || req.locationId || req.user.locationId;
+    let isBangalore = isBangaloreLocation(orderCtx.targetLocation || req.branch || req.dbName);
+    if (locationIdForCheck && !isBangalore) {
       const LocationModel = req.models?.Location || require('../models/Location');
-      const loc = await LocationModel.findById(locationIdForCheck);
-      if (loc && !loc.name.toLowerCase().includes('bangalore') && !loc.name.toLowerCase().includes('bengaluru')) {
-        isBangalore = false;
+      const loc = await LocationModel.findById(locationIdForCheck).catch(() => null);
+      if (loc) {
+        isBangalore = isBangaloreLocation(loc);
       }
     }
 
@@ -1110,6 +1153,26 @@ const handleCreateOrder = async (req, res, options = {}) => {
       if (finalDeliverySlot.startTime !== '*' && !finalDeliverySlot.startTime.includes(deliveryDay)) {
         finalDeliverySlot.startTime = `${deliveryDay}, ${finalDeliverySlot.startTime}`;
       }
+    }
+
+    let bangaloreDeliveryMeta = null;
+    if (isBangalore) {
+      const blrSchedule = calculateBangaloreDeliverySchedule(new Date(), new Date());
+      if (!options.quoteOnly && !blrSchedule.isBeforeCutoff && isSlotSameDayPromise(finalDeliverySlot || deliverySlot)) {
+        return res.status(400).json({
+          message: 'Same-day delivery is only available for orders placed before 10:00 AM IST. Delivery has moved to the next delivery day.',
+          code: 'BANGALORE_CUTOFF_PASSED',
+          deliverySchedule: blrSchedule
+        });
+      }
+      bangaloreDeliveryMeta = {
+        expectedDeliveryDate: blrSchedule.expectedDeliveryDate,
+        expectedDeliveryDateKey: blrSchedule.expectedDeliveryDateKey,
+        expectedDeliveryDayLabel: blrSchedule.deliveryDayLabel,
+        deliveryScheduleMessage: blrSchedule.message,
+        isSameDayDelivery: blrSchedule.isSameDayDelivery,
+        deliveryCutoffApplied: true
+      };
     }
 
     const calculatedTotalWithoutCommissionsRounded = round2(calculatedTotalWithoutCommissions);
@@ -1154,6 +1217,7 @@ const handleCreateOrder = async (req, res, options = {}) => {
       _id: preAllocatedOrderId,
       orderNumber,
       userId: targetUserId,
+      locationId: orderCtx.targetLocation?.locationId || req.locationId || null,
       type: targetUserRole === 'b2b' ? 'b2b' : 'b2c',
       items: enrichedItems,
       totalAmount: finalPayableAmount,
@@ -1173,6 +1237,7 @@ const handleCreateOrder = async (req, res, options = {}) => {
       sellerPickups: sellerPickups,
       deliveryOtp: null,
       deliverySlot: finalDeliverySlot,
+      ...(bangaloreDeliveryMeta || {}),
       placedBySalesAssociate: isSalesOrder,
       salesAssociateId: salesAssociateId,
       ...(placedBySalesperson ? { salesAssociateName: req.user.name, salesDeliveryOtpIssued: true } : {}),
@@ -1249,13 +1314,14 @@ router.get('/myorders', protect, async (req, res) => {
       }
     }
 
+    const fallbackLoc = req.branch || req.dbName || null;
     const responseOrders = orders.map(ord => {
       const obj = ord.toObject ? ord.toObject() : { ...ord };
       obj.deliveryCharge = obj.deliveryCharge ?? 0;
       obj.deliveryOtp = obj.deliveryOtp ?? null;
       obj.returnCustomerOtp = obj.returnCustomerOtp ?? null;
       obj.returnCustomerOtpExpiresAt = obj.returnCustomerOtpExpiresAt ?? null;
-      return obj;
+      return enrichBangaloreOrderDeliveryFields(obj, fallbackLoc);
     });
 
     res.json(responseOrders);
@@ -1304,6 +1370,7 @@ router.get('/admin/all', protect, async (req, res) => {
           return role === targetRole;
         });
       }
+      orders = orders.map(o => enrichBangaloreOrderDeliveryFields(o));
       res.json(orders);
     } else {
       const { Order: OrderModel } = getModels(req);
@@ -1314,7 +1381,12 @@ router.get('/admin/all', protect, async (req, res) => {
         .populate('cashPersonId', 'name phone')
         .populate('items.productId').populate('items.seller.sellerId', 'name businessName storeName companyName qrCodeDoc qrOption')
         .sort({ createdAt: -1 });
-      res.json(orders);
+      const branchFallback = req.branch || req.dbName || null;
+      const enriched = orders.map(o => {
+        const obj = o.toObject ? o.toObject() : { ...o };
+        return enrichBangaloreOrderDeliveryFields(obj, branchFallback);
+      });
+      res.json(enriched);
     }
   } catch (error) {
     res.status(500).json({ message: error.message });
@@ -3026,9 +3098,23 @@ router.post('/admin/create', protect, async (req, res) => {
     const adminOrderNumber = await getNextOrderNumber(CounterModel, OrderModel);
     const { invoiceSequence: adminInvSeq, orderRef: adminOrdRef, invoiceNumber: adminInvNum } = await assignInvoiceDetails(OrderModel);
 
+    const adminIsBlr = isBangaloreLocation(req.branch || req.dbName || shippingAddress);
+    const adminBlrMeta = adminIsBlr ? (() => {
+      const s = calculateBangaloreDeliverySchedule(new Date(), new Date());
+      return {
+        expectedDeliveryDate: s.expectedDeliveryDate,
+        expectedDeliveryDateKey: s.expectedDeliveryDateKey,
+        expectedDeliveryDayLabel: s.deliveryDayLabel,
+        deliveryScheduleMessage: s.message,
+        isSameDayDelivery: s.isSameDayDelivery,
+        deliveryCutoffApplied: true
+      };
+    })() : {};
+
     const order = new OrderModel({
       orderNumber: adminOrderNumber,
       userId,
+      locationId: req.locationId || null,
       type: targetUser.role === 'b2b' ? 'b2b' : 'b2c',
       items: enrichedItems,
       totalAmount: pricing.totalAmount,
@@ -3043,6 +3129,7 @@ router.post('/admin/create', protect, async (req, res) => {
       pickupCode: globalPickupOtp,
       sellerPickups: sellerPickups,
       deliveryOtp: null,
+      ...adminBlrMeta,
       invoiceSequence: adminInvSeq,
       orderRef: adminOrdRef,
       invoiceNumber: adminInvNum

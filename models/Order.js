@@ -426,6 +426,30 @@ const orderSchema = new mongoose.Schema({
     startTime: String,
     endTime: String
   },
+  expectedDeliveryDate: {
+    type: Date,
+    default: null
+  },
+  expectedDeliveryDateKey: {
+    type: String,
+    default: null
+  },
+  expectedDeliveryDayLabel: {
+    type: String,
+    default: null
+  },
+  deliveryScheduleMessage: {
+    type: String,
+    default: null
+  },
+  isSameDayDelivery: {
+    type: Boolean,
+    default: null
+  },
+  deliveryCutoffApplied: {
+    type: Boolean,
+    default: false
+  },
   placedBySalesAssociate: {
     type: Boolean,
     default: false
