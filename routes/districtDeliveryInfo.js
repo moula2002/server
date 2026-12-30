@@ -27,7 +27,12 @@ const DAY_INDEX = DELIVERY_DAYS.reduce((acc, day, idx) => {
 const normalizeDeliveryDay = (rawDay) => {
     if (!rawDay) return null;
     const cleaned = String(rawDay).trim().toLowerCase();
-    return DELIVERY_DAYS.find((d) => d.toLowerCase() === cleaned) || null;
+    const compact = cleaned.replace(/\s+/g, '');
+    return (
+        DELIVERY_DAYS.find(
+            (d) => d.toLowerCase() === cleaned || d.toLowerCase().replace(/\s+/g, '') === compact
+        ) || null
+    );
 };
 
 const isGlobalOrSuperAdmin = (req) => {
