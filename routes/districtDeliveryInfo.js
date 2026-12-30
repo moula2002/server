@@ -20,18 +20,14 @@ const ALLOWED_ADMIN_ROLES = [
 ];
 
 const DAY_INDEX = DELIVERY_DAYS.reduce((acc, day, idx) => {
-    acc[day.toLowerCase()] = idx;
+    acc[day] = idx;
     return acc;
 }, {});
 
-const escapeRegex = (str) => String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
 const normalizeDeliveryDay = (rawDay) => {
     if (!rawDay) return null;
-    const cleaned = String(rawDay).replace(/\s+/g, ' ').trim();
-    if (!cleaned) return null;
-    const weekdayMatch = DELIVERY_DAYS.find((d) => d.toLowerCase() === cleaned.toLowerCase());
-    return weekdayMatch || cleaned;
+    const cleaned = String(rawDay).trim().toLowerCase();
+    return DELIVERY_DAYS.find((d) => d.toLowerCase() === cleaned) || null;
 };
 
 const isGlobalOrSuperAdmin = (req) => {
@@ -54,17 +50,14 @@ const requireDeliveryInfoAdmin = (req, res, next) => {
 
 const sortByDayAndLocation = (items = []) => {
     return [...items].sort((a, b) => {
-        const idxA = DAY_INDEX[String(a.deliveryDay || '').toLowerCase()] ?? 99;
-        const idxB = DAY_INDEX[String(b.deliveryDay || '').toLowerCase()] ?? 99;
-        if (idxA !== idxB) return idxA - idxB;
-        const locCompare = String(a.locationName || '').localeCompare(String(b.locationName || ''));
-        if (locCompare !== 0) return locCompare;
-        return String(a.deliveryDay || '').localeCompare(String(b.deliveryDay || ''));
+        const dayDiff = (DAY_INDEX[a.deliveryDay] ?? 99) - (DAY_INDEX[b.deliveryDay] ?? 99);
+        if (dayDiff !== 0) return dayDiff;
+        return String(a.locationName || '').localeCompare(String(b.locationName || ''));
     });
 };
 
 // @route   GET /api/district-delivery-info/days
-// @desc    Return suggested delivery days list
+// @desc    Return canonical delivery days list
 // @access  Public
 router.get('/days', (req, res) => {
     return res.json({ days: DELIVERY_DAYS });
@@ -104,10 +97,10 @@ router.get('/public', async (req, res) => {
             const normalizedDay = normalizeDeliveryDay(req.query.deliveryDay);
             if (!normalizedDay) {
                 return res.status(400).json({
-                    message: 'Invalid deliveryDay filter.',
+                    message: `Invalid deliveryDay. Allowed values: ${DELIVERY_DAYS.join(', ')}`,
                 });
             }
-            filter.deliveryDay = { $regex: new RegExp(`^${escapeRegex(normalizedDay)}$`, 'i') };
+            filter.deliveryDay = normalizedDay;
         }
 
         const DistrictDeliveryInfo = await getDistrictDeliveryInfoModel();
@@ -125,7 +118,7 @@ router.get('/public', async (req, res) => {
                 name: ctx.location.name || ctx.location.city || '',
                 dbName: ctx.dbName,
             },
-            days: sorted.map((d) => d.deliveryDay),
+            days: DELIVERY_DAYS,
             items: sorted,
         });
     } catch (error) {
@@ -143,9 +136,12 @@ router.get('/', requireDeliveryInfoAdmin, async (req, res) => {
 
         if (req.query.deliveryDay) {
             const normalizedDay = normalizeDeliveryDay(req.query.deliveryDay);
-            if (normalizedDay) {
-                filter.deliveryDay = { $regex: new RegExp(`^${escapeRegex(normalizedDay)}$`, 'i') };
+            if (!normalizedDay) {
+                return res.status(400).json({
+                    message: `Invalid deliveryDay filter. Allowed: ${DELIVERY_DAYS.join(', ')}`,
+                });
             }
+            filter.deliveryDay = normalizedDay;
         }
 
         if (!isGlobalOrSuperAdmin(req) && req.admin?.locationId) {
@@ -176,14 +172,14 @@ router.get('/', requireDeliveryInfoAdmin, async (req, res) => {
 });
 
 // @route   POST /api/district-delivery-info
-// @desc    Create district-wise delivery information for a manually entered delivery day & location
+// @desc    Create district-wise delivery information for a specific delivery day & location
 // @access  Private (Admin)
 router.post('/', requireDeliveryInfoAdmin, async (req, res) => {
     try {
         const normalizedDay = normalizeDeliveryDay(req.body.deliveryDay);
         if (!normalizedDay) {
             return res.status(400).json({
-                message: 'Please enter a delivery day / schedule.',
+                message: `Please select a valid delivery day (${DELIVERY_DAYS.join(', ')}).`,
             });
         }
 
@@ -215,12 +211,12 @@ router.post('/', requireDeliveryInfoAdmin, async (req, res) => {
         const DistrictDeliveryInfo = await getDistrictDeliveryInfoModel();
         const existing = await DistrictDeliveryInfo.findOne({
             locationId: ctx.location._id,
-            deliveryDay: { $regex: new RegExp(`^${escapeRegex(normalizedDay)}$`, 'i') },
+            deliveryDay: normalizedDay,
         }).lean();
 
         if (existing) {
             return res.status(409).json({
-                message: `Delivery information already exists for ${ctx.location.city || ctx.location.name} on "${existing.deliveryDay}". Please use Edit to update it.`,
+                message: `Delivery information already exists for ${ctx.location.city || ctx.location.name} on ${normalizedDay}. Please use Edit to update it.`,
                 existingId: existing._id,
             });
         }
@@ -283,7 +279,7 @@ router.put('/:id', requireDeliveryInfoAdmin, async (req, res) => {
             const normalizedDay = normalizeDeliveryDay(req.body.deliveryDay);
             if (!normalizedDay) {
                 return res.status(400).json({
-                    message: 'Delivery day / schedule cannot be empty.',
+                    message: `Invalid delivery day. Allowed values: ${DELIVERY_DAYS.join(', ')}`,
                 });
             }
             targetDay = normalizedDay;
@@ -329,12 +325,12 @@ router.put('/:id', requireDeliveryInfoAdmin, async (req, res) => {
         const duplicate = await DistrictDeliveryInfo.findOne({
             _id: { $ne: existing._id },
             locationId: targetLocationId,
-            deliveryDay: { $regex: new RegExp(`^${escapeRegex(targetDay)}$`, 'i') },
+            deliveryDay: targetDay,
         }).lean();
 
         if (duplicate) {
             return res.status(409).json({
-                message: `Another record already exists for ${targetLocationName} on "${duplicate.deliveryDay}".`,
+                message: `Another record already exists for ${targetLocationName} on ${targetDay}.`,
             });
         }
 
