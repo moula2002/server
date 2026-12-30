@@ -242,6 +242,73 @@ router.put('/:id/read', protect, async (req, res) => {
   }
 });
 
+// @route   DELETE /api/notifications/all (and DELETE /api/notifications)
+// @desc    Delete all notifications in active branch (or all branches for global admin)
+const handleDeleteAllNotifications = async (req, res) => {
+  try {
+    const allowedRoles = ['super_admin', 'superadmin', 'normal_admin', 'manager', 'accounting', 'b2b_admin', 'b2c_admin', 'logistics'];
+    const isAdmin = !!req.admin && allowedRoles.includes(String(req.admin.role || '').toLowerCase());
+    if (!isAdmin) {
+      return res.status(403).json({ message: '403 Forbidden: Authorized Admin access required to delete all notifications.' });
+    }
+
+    if (req.locationId) {
+      const NotificationModel = getModel('Notification', req);
+      const result = await NotificationModel.deleteMany({});
+      return res.json({
+        message: 'All notifications deleted successfully.',
+        deletedCount: result.deletedCount || 0,
+      });
+    }
+
+    if (!req.globalAdmin) {
+      return res.status(403).json({ message: 'Select a valid branch or use Global Access.' });
+    }
+
+    const { getCentralConn, resolveLocationDbName } = require('../utils/aggregator');
+    const { connectDBByLocation } = require('../utils/db_manager');
+    const NotificationSchema = require('../models/Notification').schema;
+
+    const central = await getCentralConn();
+    const CentralLocation = central.models.Location || central.model('Location', require('../models/Location').schema);
+    const locations = await CentralLocation.find({ isActive: { $ne: false } }).lean();
+
+    let totalDeleted = 0;
+    const processedDbs = new Set();
+
+    for (const loc of locations || []) {
+      const dbName = resolveLocationDbName(loc);
+      if (!dbName || processedDbs.has(dbName)) continue;
+      processedDbs.add(dbName);
+      try {
+        const conn = await connectDBByLocation(loc._id.toString(), dbName);
+        const TenantNotification = conn.models.Notification || conn.model('Notification', NotificationSchema);
+        const r = await TenantNotification.deleteMany({});
+        totalDeleted += r.deletedCount || 0;
+      } catch (tenantErr) {
+        console.warn(`[Notifications DeleteAll] Skipped ${dbName}:`, tenantErr.message);
+      }
+    }
+
+    const defaultDbName = require('mongoose').connection?.name;
+    if (defaultDbName && !processedDbs.has(defaultDbName)) {
+      const NotificationModel = getModel('Notification', req);
+      const r = await NotificationModel.deleteMany({});
+      totalDeleted += r.deletedCount || 0;
+    }
+
+    return res.json({
+      message: 'All notifications deleted successfully.',
+      deletedCount: totalDeleted,
+    });
+  } catch (error) {
+    res.status(500).json({ message: error.message });
+  }
+};
+
+router.delete('/all', protect, handleDeleteAllNotifications);
+router.delete('/', protect, handleDeleteAllNotifications);
+
 // @route   DELETE /api/notifications/:id
 // @desc    Delete a notification
 router.delete('/:id', protect, async (req, res) => {
