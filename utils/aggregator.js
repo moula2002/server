@@ -69,18 +69,7 @@ const runQueryOnConnection = async (connection, modelName, query, populate, sele
   return mongooseQuery.lean();
 };
 
-/**
- * Aggregates data from all active tenant databases (and default global connection if not already queried)
- * @param {string} modelName - e.g. 'Product', 'Order', 'Category', 'Seller', 'Driver', 'User', 'SubCategory'
- * @param {Object} req - Express request
- * @param {Object} query - Mongoose find query
- * @param {Array|string} populate - Mongoose populate arguments
- * @param {string} select - Mongoose select fields
- * @param {Object} sort - Mongoose sort argument
- * @returns {Promise<Array>}
- */
-const aggregateGET = async (modelName, req, query = {}, populate = [], select = '', sort = null) => {
-  if (!req?.globalAdmin) throw new Error('Global administrator required');
+const executeCrossTenantQuery = async (modelName, query = {}, populate = [], select = '', sort = null) => {
   try {
     const central = await getCentralConn();
     const CentralLocation = central.models.Location || central.model('Location', require('../models/Location').schema);
@@ -203,6 +192,40 @@ const aggregateGET = async (modelName, req, query = {}, populate = [], select = 
     console.error(`[Aggregator] Global aggregation failed for ${modelName}:`, error);
     throw error;
   }
+};
+
+/**
+ * Aggregates data from all active tenant databases (and default global connection if not already queried)
+ * @param {string} modelName - e.g. 'Product', 'Order', 'Category', 'Seller', 'Driver', 'User', 'SubCategory'
+ * @param {Object} req - Express request
+ * @param {Object} query - Mongoose find query
+ * @param {Array|string} populate - Mongoose populate arguments
+ * @param {string} select - Mongoose select fields
+ * @param {Object} sort - Mongoose sort argument
+ * @returns {Promise<Array>}
+ */
+const aggregateGET = async (modelName, req, query = {}, populate = [], select = '', sort = null) => {
+  if (!req?.globalAdmin) throw new Error('Global administrator required');
+  return executeCrossTenantQuery(modelName, query, populate, select, sort);
+};
+
+/**
+ * Strictly scoped cross-branch lookup for an authenticated sales associate's own assigned B2B records.
+ * Forces `salesAssociateId: req.user._id` so sales users can never access unassigned or other reps' records.
+ */
+const aggregateForSalesAssociate = async (modelName, req, query = {}, populate = [], select = '', sort = null) => {
+  if (req?.user?.role !== 'sales' || !req?.user?._id) {
+    throw new Error('Sales associate access required');
+  }
+  if (!['User', 'Order'].includes(modelName)) {
+    throw new Error(`Model ${modelName} is not permitted for sales cross-branch lookup`);
+  }
+  const scopedQuery = {
+    ...query,
+    ...(modelName === 'User' ? { role: 'b2b' } : {}),
+    salesAssociateId: req.user._id
+  };
+  return executeCrossTenantQuery(modelName, scopedQuery, populate, select, sort);
 };
 
 /**
@@ -349,6 +372,7 @@ const getActivePincodesForLocation = async (conn, locationDoc = null) => {
 
 module.exports = {
   aggregateGET,
+  aggregateForSalesAssociate,
   getCentralConn,
   resolveLocationDbName,
   findDocAcrossTenants,
