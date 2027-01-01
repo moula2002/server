@@ -6,7 +6,7 @@ const { protect } = require('../middleware/auth');
 const multiTenant = require('../middleware/multiTenant');
 const { getModel } = require('../utils/model_loader');
 const { getCentralConn, connectDBByLocation } = require('../utils/db_manager');
-const { aggregateGET } = require('../utils/aggregator');
+const { aggregateGET, aggregateForSalesAssociate } = require('../utils/aggregator');
 const { getDeliveryAddress } = require('../utils/b2bDeliveryAddress');
 const { getSalesHistoryDeliveryOtp } = require('../utils/salesDeliveryOtp');
 const ordersRouter = require('./orders');
@@ -114,7 +114,7 @@ router.get('/b2b-customers', protect, multiTenant, async (req, res) => {
 
     // Branches outside the signed-in context list only customers assigned to this salesperson.
     const assigned = { role: 'b2b', salesAssociateId: req.user._id };
-    const acrossBranches = await aggregateGET('User', req, assigned, [], fields);
+    const acrossBranches = await aggregateForSalesAssociate('User', req, assigned, [], fields);
     const GlobalUser = require('../models/User');
     const globalUsers = UserModel === GlobalUser ? [] : await GlobalUser.find(assigned).select(fields).lean();
     const customers = new Map();
@@ -401,7 +401,7 @@ router.get('/b2b-orders', protect, multiTenant, async (req, res) => {
     if (req.user.role === 'sales') {
       const otpSelect = '+salesDeliveryOtpEncrypted';
       const salesPopulate = [{ path: 'userId', select: 'name businessName' }];
-      const branchOrders = await aggregateGET('Order', req, filter, salesPopulate, otpSelect, { createdAt: -1 });
+      const branchOrders = await aggregateForSalesAssociate('Order', req, filter, salesPopulate, otpSelect, { createdAt: -1 });
       const GlobalOrder = require('../models/Order');
       const globalOrders = OrderModel === GlobalOrder ? [] : await GlobalOrder.find(filter).select(otpSelect).populate(salesPopulate).lean();
       const orders = await OrderModel.find(filter)
